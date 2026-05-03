@@ -42,16 +42,22 @@ go run ./cmd/node \
   --target 127.0.0.1:8080
 ```
 
-### 3) 由 client 申请隧道元数据
+### 3) 由 client 发现 node（含延迟）
+
+```bash
+go run ./cmd/client --mode discover --center http://127.0.0.1:18000
+```
+
+### 4) 由 client 自动选点并申请隧道
 
 ```bash
 go run ./cmd/client \
   --center http://127.0.0.1:18000 \
   --client-id c1 \
-  --node-id node-1 \
   --protocol tcp \
   --target 127.0.0.1:8080 \
-  --external-port 19000
+  --external-port 0 \
+  --mode create
 ```
 
 ## 下一阶段

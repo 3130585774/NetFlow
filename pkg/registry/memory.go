@@ -10,13 +10,17 @@ import (
 )
 
 type Memory struct {
-	mu      sync.RWMutex
-	nodes   map[string]proto.NodeInfo
-	tunnels map[string]proto.TunnelInfo
+	mu        sync.RWMutex
+	nodes     map[string]proto.NodeInfo
+	tunnels   map[string]proto.TunnelInfo
+	portStart int
+	portEnd   int
 }
 
-func NewMemory() *Memory {
-	return &Memory{nodes: map[string]proto.NodeInfo{}, tunnels: map[string]proto.TunnelInfo{}}
+func NewMemory() *Memory { return NewMemoryWithPortRange(20000, 30000) }
+
+func NewMemoryWithPortRange(start, end int) *Memory {
+	return &Memory{nodes: map[string]proto.NodeInfo{}, tunnels: map[string]proto.TunnelInfo{}, portStart: start, portEnd: end}
 }
 
 func (m *Memory) UpsertNode(node proto.NodeInfo) {
@@ -25,7 +29,6 @@ func (m *Memory) UpsertNode(node proto.NodeInfo) {
 	node.LastSeenAt = time.Now().UTC()
 	m.nodes[node.NodeID] = node
 }
-
 func (m *Memory) ListNodes() []proto.NodeInfo {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -42,7 +45,14 @@ func (m *Memory) CreateTunnel(in proto.TunnelInfo) (proto.TunnelInfo, error) {
 	if _, ok := m.nodes[in.NodeID]; !ok {
 		return proto.TunnelInfo{}, errors.New("node not found")
 	}
-	if in.ExternalPort <= 0 {
+	if in.ExternalPort == 0 {
+		p, err := m.allocatePortLocked(in.NodeID)
+		if err != nil {
+			return proto.TunnelInfo{}, err
+		}
+		in.ExternalPort = p
+	}
+	if in.ExternalPort < 0 {
 		return proto.TunnelInfo{}, errors.New("invalid external_port")
 	}
 	for _, t := range m.tunnels {
@@ -57,6 +67,22 @@ func (m *Memory) CreateTunnel(in proto.TunnelInfo) (proto.TunnelInfo, error) {
 	return in, nil
 }
 
+func (m *Memory) allocatePortLocked(nodeID string) (int, error) {
+	for p := m.portStart; p <= m.portEnd; p++ {
+		used := false
+		for _, t := range m.tunnels {
+			if t.NodeID == nodeID && t.ExternalPort == p {
+				used = true
+				break
+			}
+		}
+		if !used {
+			return p, nil
+		}
+	}
+	return 0, errors.New("no available external_port on node")
+}
+
 func (m *Memory) ListTunnels() []proto.TunnelInfo {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -66,7 +92,6 @@ func (m *Memory) ListTunnels() []proto.TunnelInfo {
 	}
 	return out
 }
-
 func (m *Memory) ListTunnelsByNode(nodeID string) []proto.TunnelInfo {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

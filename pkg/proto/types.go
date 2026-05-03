@@ -8,17 +8,12 @@ type RegisterNodeRequest struct {
 	Token  string `json:"token"`
 }
 
-type RegisterClientRequest struct {
-	ClientID string `json:"client_id"`
-	Token    string `json:"token"`
-}
-
 type CreateTunnelRequest struct {
 	ClientID     string `json:"client_id"`
 	NodeID       string `json:"node_id"`
 	Protocol     string `json:"protocol"`
 	TargetAddr   string `json:"target_addr"`
-	ExternalPort int    `json:"external_port"`
+	ExternalPort int    `json:"external_port,omitempty"`
 }
 
 type APIResponse struct {
