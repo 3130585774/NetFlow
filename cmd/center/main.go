@@ -57,6 +57,11 @@ func main() {
 			}
 			writeOK(w, t)
 		case http.MethodGet:
+			nodeID := req.URL.Query().Get("node_id")
+			if nodeID != "" {
+				writeOK(w, r.ListTunnelsByNode(nodeID))
+				return
+			}
 			writeOK(w, r.ListTunnels())
 		default:
 			writeErr(w, "method not allowed", 405)

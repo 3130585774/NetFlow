@@ -15,6 +15,7 @@ NetFlow 是一个用于游戏联机与服务外放的内网穿透系统，采用
 - 可插拔传输层接口 `pkg/transport.Transport`
 - 内置 TCP 传输插件 `pkg/transport/tcp`
 - node 进程填写服务端地址后会自动注册，并周期性心跳重注册
+- node 会自动从 center 拉取分配给本节点的隧道并动态启动监听
 - node 进程可直接将公网端口流量转发到指定目标地址
 
 ## 快速开始

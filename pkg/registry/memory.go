@@ -45,6 +45,11 @@ func (m *Memory) CreateTunnel(in proto.TunnelInfo) (proto.TunnelInfo, error) {
 	if in.ExternalPort <= 0 {
 		return proto.TunnelInfo{}, errors.New("invalid external_port")
 	}
+	for _, t := range m.tunnels {
+		if t.NodeID == in.NodeID && t.ExternalPort == in.ExternalPort {
+			return proto.TunnelInfo{}, errors.New("external_port already allocated on this node")
+		}
+	}
 	id := fmt.Sprintf("%s-%d", in.NodeID, time.Now().UnixNano())
 	in.TunnelID = id
 	in.CreatedAt = time.Now().UTC()
@@ -58,6 +63,18 @@ func (m *Memory) ListTunnels() []proto.TunnelInfo {
 	out := make([]proto.TunnelInfo, 0, len(m.tunnels))
 	for _, t := range m.tunnels {
 		out = append(out, t)
+	}
+	return out
+}
+
+func (m *Memory) ListTunnelsByNode(nodeID string) []proto.TunnelInfo {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]proto.TunnelInfo, 0)
+	for _, t := range m.tunnels {
+		if t.NodeID == nodeID {
+			out = append(out, t)
+		}
 	}
 	return out
 }
