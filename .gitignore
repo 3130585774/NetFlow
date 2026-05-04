@@ -1,0 +1,7 @@
+.gocache/
+.gomodcache/
+dist/
+netflow.db
+*.db
+web/node_modules/
+web/dist/

@@ -1,0 +1,27 @@
+center:
+  addr: ":18000"
+  admin_token: "change-me"
+  admin_user: "admin"
+  admin_password: "admin"
+  port_start: 20000
+  port_end: 30000
+
+database:
+  host: "172.21.0.37"
+  port: "5433"
+  user: "housevhub"
+  password: "housevhub"
+  name: "housevhub"
+  sslmode: "disable"
+  connect_timeout: "5"
+
+node:
+  center: "http://127.0.0.1:18000"
+  node_id: "node-1"
+  node_addr: "127.0.0.1:19100"
+  public_domain: ""
+  region: "default"
+  tunnel_listen: ":19100"
+  port_start: 20000
+  port_end: 30000
+  token: "change-me"

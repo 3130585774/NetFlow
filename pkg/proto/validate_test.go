@@ -16,9 +16,18 @@ func TestCreateTunnelRequestValidate(t *testing.T) {
 	if err := ok.Validate(); err != nil {
 		t.Fatal(err)
 	}
+	ok.Protocol = "udp"
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("unexpected udp err: %v", err)
+	}
 	bad := ok
 	bad.ExternalPort = 70000
 	if err := bad.Validate(); err == nil {
 		t.Fatal("expected error")
+	}
+	bad = ok
+	bad.Protocol = "icmp"
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected protocol error")
 	}
 }
