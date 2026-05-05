@@ -96,7 +96,7 @@ button, input, select { font: inherit; }
   margin-bottom: 18px;
 }
 
-.segmented button, .sidebar nav button, .logout, .ghost, .copy {
+.segmented button, .sidebar nav button, .logout, .ghost, .copy, .danger {
   border: 0;
   background: transparent;
   cursor: pointer;
@@ -291,6 +291,22 @@ td { color: #213246; }
   gap: 6px;
   color: #0d5c63;
   font-weight: 650;
+}
+
+.row-actions {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.danger {
+  min-height: 30px;
+  border: 1px solid #f1b8b8;
+  border-radius: 6px;
+  padding: 0 10px;
+  background: #fff5f5;
+  color: #a12828;
+  font-weight: 700;
 }
 
 @media (max-width: 920px) {

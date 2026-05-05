@@ -32,6 +32,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if err := cfg.ValidateProductionSecrets(); err != nil {
+		log.Fatal(err)
+	}
 	node := cfg.Node
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -53,7 +56,7 @@ func main() {
 	go serveClientTunnels(ctx, log, node.TunnelListen, broker)
 
 	runner := newTunnelRunner(log, broker)
-	runner.Run(ctx, node.Center, node.NodeID)
+	runner.Run(ctx, node.Center, node.NodeID, node.Token)
 }
 
 type tunnelHello struct {
@@ -164,6 +167,7 @@ type tunnelRunner struct {
 	log     interface{ Printf(string, ...any) }
 	center  string
 	nodeID  string
+	token   string
 	broker  *clientBroker
 	started map[string]context.CancelFunc
 	stats   *trafficStats
@@ -174,9 +178,10 @@ func newTunnelRunner(log interface{ Printf(string, ...any) }, broker *clientBrok
 	return &tunnelRunner{log: log, broker: broker, started: map[string]context.CancelFunc{}, stats: newTrafficStats()}
 }
 
-func (r *tunnelRunner) Run(ctx context.Context, center, nodeID string) {
+func (r *tunnelRunner) Run(ctx context.Context, center, nodeID, token string) {
 	r.center = center
 	r.nodeID = nodeID
+	r.token = token
 	tk := time.NewTicker(3 * time.Second)
 	reportTk := time.NewTicker(time.Minute)
 	defer tk.Stop()
@@ -194,7 +199,12 @@ func (r *tunnelRunner) Run(ctx context.Context, center, nodeID string) {
 }
 
 func (r *tunnelRunner) syncTunnels(ctx context.Context, center, nodeID string) {
-	resp, err := http.Get(fmt.Sprintf("%s/v1/tunnels?node_id=%s", center, nodeID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/api/nodes/%s/tunnels", center, nodeID), nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+r.token)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		r.log.Printf("fetch tunnels failed: %v", err)
 		return
@@ -439,6 +449,7 @@ func (r *tunnelRunner) reportTraffic(ctx context.Context) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+r.token)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		r.log.Printf("traffic report failed: %v", err)

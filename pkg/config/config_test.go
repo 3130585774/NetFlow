@@ -47,3 +47,11 @@ node:
 		t.Fatal("expected invalid node_addr error")
 	}
 }
+
+func TestValidateProductionSecretsRejectsDefaults(t *testing.T) {
+	cfg := DefaultApp()
+	cfg.Security.RejectDefaultSecrets = true
+	if err := cfg.ValidateProductionSecrets(); err == nil {
+		t.Fatal("expected default secret rejection")
+	}
+}

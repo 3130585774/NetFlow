@@ -149,3 +149,125 @@ func TestCardRedeemFiltersRegionsAndEnablesTunnel(t *testing.T) {
 		t.Fatal("expected redeemed card to be single-use")
 	}
 }
+
+func TestLegacyPasswordMigratesAndSessionsCanBeRevoked(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t, 23000, 23002)
+	defer s.Close()
+
+	username := testID("legacy")
+	userID := testID("usr")
+	_, err := s.ExecContext(ctx, `insert into users(user_id, username, password_hash, role, tunnel_limit, monthly_traffic_max, default_rate_limit, expires_at, created_at) values(?,?,?,?,?,?,?,?,?)`,
+		userID, username, hashSecret("secret"), RoleCustomer, 1, 0, 0, encodeTime(time.Now().UTC().AddDate(0, 1, 0)), encodeTime(time.Now().UTC()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	login, err := s.Login(ctx, username, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var passwordHash string
+	if err := s.QueryRowContext(ctx, `select password_hash from users where user_id = ?`, userID).Scan(&passwordHash); err != nil {
+		t.Fatal(err)
+	}
+	if passwordHash == hashSecret("secret") {
+		t.Fatal("expected legacy password hash to be upgraded")
+	}
+	if sessions, err := s.ListSessions(ctx, userID); err != nil || len(sessions) == 0 {
+		t.Fatalf("expected active session, sessions=%+v err=%v", sessions, err)
+	}
+	if err := s.RevokeToken(ctx, login.Token); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UserByToken(ctx, login.Token); err == nil {
+		t.Fatal("expected revoked token to be rejected")
+	}
+}
+
+func TestDisableUserAndNodeCloseActiveTunnels(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t, 24000, 24002)
+	defer s.Close()
+
+	admin, err := s.CreateUser(ctx, testID("admin"), "secret", RoleAdmin, 10, 0, 0, time.Now().UTC().AddDate(1, 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeID := testID("node")
+	if err := s.UpsertNode(ctx, proto.RegisterNodeRequest{NodeID: nodeID, Addr: "127.0.0.1:19100", Token: "node-token", PortStart: 24000, PortEnd: 24002}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.NodeTokenValid(ctx, nodeID, "node-token") {
+		t.Fatal("expected node token to validate")
+	}
+	tun, err := s.CreateTunnel(ctx, admin, proto.CreateTunnelRequest{ClientID: "c1", NodeID: nodeID, Protocol: "tcp", TargetAddr: "127.0.0.1:8080"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CloseTunnel(ctx, tun.TunnelID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DisableNode(ctx, nodeID); err != nil {
+		t.Fatal(err)
+	}
+	if s.NodeTokenValid(ctx, nodeID, "node-token") {
+		t.Fatal("expected disabled node token to be rejected")
+	}
+}
+
+func TestUserDefaultsUpdateAndDelete(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t, 25000, 25002)
+	defer s.Close()
+
+	user, err := s.RegisterUser(ctx, testID("customer"), "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !user.ExpiresAt.Equal(NeverExpires()) {
+		t.Fatalf("expected registered user to never expire, got %s", user.ExpiresAt)
+	}
+	updated, err := s.UpdateUser(ctx, user.UserID, proto.UpdateUserRequest{
+		Username:          user.Username + "_renamed",
+		TunnelLimit:       9,
+		MonthlyTrafficMax: 2048,
+		DefaultRateLimit:  128,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Username != user.Username+"_renamed" || updated.TunnelLimit != 9 || updated.MonthlyTrafficMax != 2048 || !updated.ExpiresAt.Equal(NeverExpires()) {
+		t.Fatalf("unexpected updated user: %+v", updated)
+	}
+	if _, err := s.UpdateUser(ctx, user.UserID, proto.UpdateUserRequest{
+		Username:          updated.Username,
+		Password:          "new-secret",
+		TunnelLimit:       updated.TunnelLimit,
+		MonthlyTrafficMax: updated.MonthlyTrafficMax,
+		DefaultRateLimit:  updated.DefaultRateLimit,
+		Disabled:          true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Login(ctx, updated.Username, "new-secret"); err == nil {
+		t.Fatal("expected disabled user login to fail")
+	}
+	if _, err := s.UpdateUser(ctx, user.UserID, proto.UpdateUserRequest{
+		Username:          updated.Username,
+		TunnelLimit:       updated.TunnelLimit,
+		MonthlyTrafficMax: updated.MonthlyTrafficMax,
+		DefaultRateLimit:  updated.DefaultRateLimit,
+		Disabled:          false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Login(ctx, updated.Username, "new-secret"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteUser(ctx, user.UserID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UserByIDAllowDisabled(ctx, user.UserID); err == nil {
+		t.Fatal("expected deleted user to be gone")
+	}
+}

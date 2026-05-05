@@ -71,9 +71,13 @@ node:
   port_start: 20000
   port_end: 30000
   token: "change-me"
+
+security:
+  reject_default_secrets: false
 ```
 
-Web 管理端与 API 在同一端口，浏览器打开 `http://127.0.0.1:18000/`。
+Web 与 API 在同一端口，浏览器打开 `http://127.0.0.1:18000/` 会进入登录页。登录后管理员进入 `/admin/`，客户进入 `/app/`。
+生产环境建议将 `security.reject_default_secrets` 改为 `true`，并修改 `admin_token`、管理员密码、node token 和数据库密码，否则进程会拒绝启动。
 生产运行前先构建 React 前端：
 
 ```bash
@@ -81,7 +85,7 @@ npm --prefix web install
 npm --prefix web run build
 ```
 
-center 固定从项目内 `web/dist` 托管前端，发行包已包含该目录。
+center 固定从项目内 `web/dist` 托管前端，发行包已包含该目录。构建产物分为 `web/dist/public`、`web/dist/customer` 和 `web/dist/admin`：未登录用户只能访问登录页和 `/public/*`，直接请求 `/app/assets/*` 或 `/admin/assets/*` 会返回 404。
 
 前端开发时可以单独启动 Vite，API 会代理到本地 center：
 
@@ -188,4 +192,12 @@ go run ./cmd/client \
 - 增加 QUIC / HTTPS tunnel 传输插件
 - 引入 Redis 做 node 心跳、在线状态和短周期指标缓存
 - 增加客户端与节点双向鉴权、租户隔离与 ACL
-- 增加支付回调、订单系统、审计日志和更完整的观测指标
+- 增加支付回调、订单系统和更完整的观测指标
+
+## 生产化安全能力
+
+- 密码使用 bcrypt 存储；旧 SHA-256 密码会在用户下次成功登录时自动升级。
+- 用户 API 通过 bearer token 或 `nf_token` cookie 鉴权，支持 `/api/auth/logout` 撤销当前会话。
+- node 拉取隧道和上报流量必须携带 node token，避免绕过 center 调度。
+- 管理员可以禁用用户、禁用节点、关闭隧道，并在 Web 后台查看审计日志。
+- `GET /healthz` 用于进程存活检查，`GET /readyz` 会检查数据库连接。

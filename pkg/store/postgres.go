@@ -16,12 +16,17 @@ import (
 	"github.com/3130585774/netflow/pkg/config"
 	"github.com/3130585774/netflow/pkg/proto"
 	_ "github.com/lib/pq"
+	"golang.org/x/crypto/bcrypt"
 )
 
 const (
 	RoleAdmin    = "admin"
 	RoleCustomer = "customer"
 )
+
+func NeverExpires() time.Time {
+	return time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+}
 
 type Store struct {
 	db        *sql.DB
@@ -139,13 +144,17 @@ func (s *Store) migrate(ctx context.Context) error {
 			monthly_traffic_max bigint not null,
 			default_rate_limit bigint not null,
 			expires_at text not null,
-			created_at text not null
+			created_at text not null,
+			disabled_at text not null default ''
 		)`,
 		`create table if not exists api_tokens (
 			token_hash text primary key,
 			user_id text not null,
 			expires_at text not null,
-			created_at text not null
+			created_at text not null,
+			revoked_at text not null default '',
+			ip text not null default '',
+			user_agent text not null default ''
 		)`,
 		`create table if not exists nodes (
 			node_id text primary key,
@@ -156,7 +165,8 @@ func (s *Store) migrate(ctx context.Context) error {
 			port_start integer not null,
 			port_end integer not null,
 			last_seen_at text not null,
-			capabilities text not null default 'tcp'
+			capabilities text not null default 'tcp',
+			disabled_at text not null default ''
 		)`,
 		`create table if not exists tunnels (
 			tunnel_id text primary key,
@@ -229,6 +239,16 @@ func (s *Store) migrate(ctx context.Context) error {
 			expires_at text not null,
 			updated_at text not null
 		)`,
+		`create table if not exists audit_logs (
+			log_id text primary key,
+			actor_id text not null default '',
+			actor_name text not null default '',
+			action text not null,
+			target text not null default '',
+			ip text not null default '',
+			user_agent text not null default '',
+			created_at text not null
+		)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.ExecContext(ctx, stmt); err != nil {
@@ -246,10 +266,14 @@ func (s *Store) migrate(ctx context.Context) error {
 		`alter table users add column expires_at text not null default '1970-01-01T00:00:00Z'`,
 		`alter table users add column created_at text not null default '1970-01-01T00:00:00Z'`,
 		`alter table users add column plan_id text not null default ''`,
+		`alter table users add column disabled_at text not null default ''`,
 		`alter table api_tokens add column token_hash text not null default ''`,
 		`alter table api_tokens add column user_id text not null default ''`,
 		`alter table api_tokens add column expires_at text not null default '1970-01-01T00:00:00Z'`,
 		`alter table api_tokens add column created_at text not null default '1970-01-01T00:00:00Z'`,
+		`alter table api_tokens add column revoked_at text not null default ''`,
+		`alter table api_tokens add column ip text not null default ''`,
+		`alter table api_tokens add column user_agent text not null default ''`,
 		`alter table nodes add column node_id text not null default ''`,
 		`alter table nodes add column addr text not null default ''`,
 		`alter table nodes add column public_domain text not null default ''`,
@@ -259,6 +283,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		`alter table nodes add column port_end integer not null default 30000`,
 		`alter table nodes add column last_seen_at text not null default '1970-01-01T00:00:00Z'`,
 		`alter table nodes add column capabilities text not null default 'tcp'`,
+		`alter table nodes add column disabled_at text not null default ''`,
 		`alter table tunnels add column tunnel_id text not null default ''`,
 		`alter table tunnels add column user_id text not null default ''`,
 		`alter table tunnels add column client_id text not null default ''`,
@@ -337,7 +362,7 @@ func isDuplicateColumn(err error) bool {
 }
 
 func splitCSV(v string) []string {
-	var out []string
+	out := []string{}
 	for _, part := range strings.Split(v, ",") {
 		part = strings.TrimSpace(part)
 		if part != "" {
@@ -389,7 +414,7 @@ func (s *Store) planRegions(ctx context.Context, planID string) ([]string, error
 		return nil, err
 	}
 	defer rows.Close()
-	var out []string
+	out := []string{}
 	for rows.Next() {
 		var r string
 		if err := rows.Scan(&r); err != nil {
@@ -422,7 +447,7 @@ func (s *Store) EnsureAdmin(ctx context.Context, username, password string) erro
 	if n > 0 {
 		return nil
 	}
-	_, err := s.CreateUser(ctx, username, password, RoleAdmin, 1000, 1<<40, 0, time.Now().UTC().AddDate(20, 0, 0))
+	_, err := s.CreateUser(ctx, username, password, RoleAdmin, 1000, 1<<40, 0, NeverExpires())
 	return err
 }
 
@@ -431,10 +456,10 @@ func (s *Store) RegisterUser(ctx context.Context, username, password string) (pr
 		UserID:    newID("usr"),
 		Username:  username,
 		Role:      RoleCustomer,
-		ExpiresAt: time.Now().UTC(),
+		ExpiresAt: NeverExpires(),
 	}
 	_, err := s.ExecContext(ctx, `insert into users(user_id, username, password_hash, role, tunnel_limit, monthly_traffic_max, default_rate_limit, expires_at, created_at) values(?,?,?,?,?,?,?,?,?)`,
-		u.UserID, username, hashSecret(password), u.Role, 0, 0, 0, encodeTime(u.ExpiresAt), encodeTime(time.Now().UTC()))
+		u.UserID, username, hashPassword(password), u.Role, 0, 0, 0, encodeTime(u.ExpiresAt), encodeTime(time.Now().UTC()))
 	return u, err
 }
 
@@ -446,7 +471,7 @@ func (s *Store) CreateUser(ctx context.Context, username, password, role string,
 		tunnelLimit = 3
 	}
 	if expiresAt.IsZero() {
-		expiresAt = time.Now().UTC().AddDate(1, 0, 0)
+		expiresAt = NeverExpires()
 	}
 	u := proto.UserInfo{
 		UserID:            newID("usr"),
@@ -458,25 +483,35 @@ func (s *Store) CreateUser(ctx context.Context, username, password, role string,
 		ExpiresAt:         expiresAt.UTC(),
 	}
 	_, err := s.ExecContext(ctx, `insert into users(user_id, username, password_hash, role, tunnel_limit, monthly_traffic_max, default_rate_limit, expires_at, created_at) values(?,?,?,?,?,?,?,?,?)`,
-		u.UserID, username, hashSecret(password), role, u.TunnelLimit, u.MonthlyTrafficMax, u.DefaultRateLimit, encodeTime(u.ExpiresAt), encodeTime(time.Now().UTC()))
+		u.UserID, username, hashPassword(password), role, u.TunnelLimit, u.MonthlyTrafficMax, u.DefaultRateLimit, encodeTime(u.ExpiresAt), encodeTime(time.Now().UTC()))
 	return u, err
 }
 
 func (s *Store) Login(ctx context.Context, username, password string) (proto.LoginResponse, error) {
+	return s.LoginWithMeta(ctx, username, password, "", "")
+}
+
+func (s *Store) LoginWithMeta(ctx context.Context, username, password, ip, userAgent string) (proto.LoginResponse, error) {
 	var u proto.UserInfo
 	var passHash string
-	var expires string
-	err := s.QueryRowContext(ctx, `select user_id, username, password_hash, role, tunnel_limit, monthly_traffic_max, default_rate_limit, expires_at from users where username = ?`, username).
-		Scan(&u.UserID, &u.Username, &passHash, &u.Role, &u.TunnelLimit, &u.MonthlyTrafficMax, &u.DefaultRateLimit, &expires)
-	if err != nil || passHash != hashSecret(password) {
+	var expires, disabledAt string
+	err := s.QueryRowContext(ctx, `select user_id, username, password_hash, role, tunnel_limit, monthly_traffic_max, default_rate_limit, expires_at, disabled_at from users where username = ?`, username).
+		Scan(&u.UserID, &u.Username, &passHash, &u.Role, &u.TunnelLimit, &u.MonthlyTrafficMax, &u.DefaultRateLimit, &expires, &disabledAt)
+	if err != nil || !checkPassword(passHash, password) {
 		return proto.LoginResponse{}, errors.New("invalid username or password")
+	}
+	if disabledAt != "" {
+		return proto.LoginResponse{}, errors.New("account disabled")
+	}
+	if !strings.HasPrefix(passHash, "$2") {
+		_, _ = s.ExecContext(ctx, `update users set password_hash = ? where user_id = ?`, hashPassword(password), u.UserID)
 	}
 	u.ExpiresAt = parseTime(expires)
 	if err := s.applyEntitlement(ctx, &u); err != nil {
 		return proto.LoginResponse{}, err
 	}
 	token := newToken()
-	_, err = s.ExecContext(ctx, `insert into api_tokens(token_hash, user_id, expires_at, created_at) values(?,?,?,?)`, hashSecret(token), u.UserID, encodeTime(time.Now().UTC().AddDate(0, 1, 0)), encodeTime(time.Now().UTC()))
+	_, err = s.ExecContext(ctx, `insert into api_tokens(token_hash, user_id, expires_at, created_at, ip, user_agent) values(?,?,?,?,?,?)`, hashSecret(token), u.UserID, encodeTime(time.Now().UTC().AddDate(0, 1, 0)), encodeTime(time.Now().UTC()), ip, userAgent)
 	if err != nil {
 		return proto.LoginResponse{}, err
 	}
@@ -485,10 +520,13 @@ func (s *Store) Login(ctx context.Context, username, password string) (proto.Log
 
 func (s *Store) UserByToken(ctx context.Context, token string) (proto.UserInfo, error) {
 	var userID string
-	var tokenExpires string
-	err := s.QueryRowContext(ctx, `select user_id, expires_at from api_tokens where token_hash = ?`, hashSecret(token)).Scan(&userID, &tokenExpires)
+	var tokenExpires, revokedAt string
+	err := s.QueryRowContext(ctx, `select user_id, expires_at, revoked_at from api_tokens where token_hash = ?`, hashSecret(token)).Scan(&userID, &tokenExpires, &revokedAt)
 	if err != nil {
 		return proto.UserInfo{}, errors.New("unauthorized")
+	}
+	if revokedAt != "" {
+		return proto.UserInfo{}, errors.New("token revoked")
 	}
 	if time.Now().UTC().After(parseTime(tokenExpires)) {
 		return proto.UserInfo{}, errors.New("token expired")
@@ -497,11 +535,23 @@ func (s *Store) UserByToken(ctx context.Context, token string) (proto.UserInfo, 
 }
 
 func (s *Store) UserByID(ctx context.Context, userID string) (proto.UserInfo, error) {
+	u, err := s.UserByIDAllowDisabled(ctx, userID)
+	if err != nil {
+		return u, err
+	}
+	if !u.DisabledAt.IsZero() {
+		return u, errors.New("account disabled")
+	}
+	return u, nil
+}
+
+func (s *Store) UserByIDAllowDisabled(ctx context.Context, userID string) (proto.UserInfo, error) {
 	var u proto.UserInfo
-	var expires string
-	err := s.QueryRowContext(ctx, `select user_id, username, role, tunnel_limit, monthly_traffic_max, default_rate_limit, expires_at from users where user_id = ?`, userID).
-		Scan(&u.UserID, &u.Username, &u.Role, &u.TunnelLimit, &u.MonthlyTrafficMax, &u.DefaultRateLimit, &expires)
+	var expires, disabledAt string
+	err := s.QueryRowContext(ctx, `select user_id, username, role, tunnel_limit, monthly_traffic_max, default_rate_limit, expires_at, disabled_at from users where user_id = ?`, userID).
+		Scan(&u.UserID, &u.Username, &u.Role, &u.TunnelLimit, &u.MonthlyTrafficMax, &u.DefaultRateLimit, &expires, &disabledAt)
 	u.ExpiresAt = parseTime(expires)
+	u.DisabledAt = parseTime(disabledAt)
 	if err != nil {
 		return u, err
 	}
@@ -509,22 +559,96 @@ func (s *Store) UserByID(ctx context.Context, userID string) (proto.UserInfo, er
 }
 
 func (s *Store) ListUsers(ctx context.Context) ([]proto.UserInfo, error) {
-	rows, err := s.QueryContext(ctx, `select user_id, username, role, tunnel_limit, monthly_traffic_max, default_rate_limit, expires_at from users order by created_at desc`)
+	rows, err := s.QueryContext(ctx, `select user_id, username, role, tunnel_limit, monthly_traffic_max, default_rate_limit, expires_at, disabled_at from users order by created_at desc`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []proto.UserInfo
+	out := []proto.UserInfo{}
 	for rows.Next() {
 		var u proto.UserInfo
-		var expires string
-		if err := rows.Scan(&u.UserID, &u.Username, &u.Role, &u.TunnelLimit, &u.MonthlyTrafficMax, &u.DefaultRateLimit, &expires); err != nil {
+		var expires, disabledAt string
+		if err := rows.Scan(&u.UserID, &u.Username, &u.Role, &u.TunnelLimit, &u.MonthlyTrafficMax, &u.DefaultRateLimit, &expires, &disabledAt); err != nil {
 			return nil, err
 		}
 		u.ExpiresAt = parseTime(expires)
+		u.DisabledAt = parseTime(disabledAt)
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) UpdateUser(ctx context.Context, userID string, in proto.UpdateUserRequest) (proto.UserInfo, error) {
+	u, err := s.UserByIDAllowDisabled(ctx, userID)
+	if err != nil {
+		return proto.UserInfo{}, err
+	}
+	username := strings.TrimSpace(in.Username)
+	if username == "" {
+		username = u.Username
+	}
+	expiresAt := NeverExpires()
+	if strings.TrimSpace(in.ExpiresAt) != "" {
+		parsed, err := time.Parse(time.RFC3339, in.ExpiresAt)
+		if err != nil {
+			return proto.UserInfo{}, errors.New("expires_at must be RFC3339 or empty")
+		}
+		expiresAt = parsed.UTC()
+	}
+	disabledAt := ""
+	if in.Disabled {
+		if !u.DisabledAt.IsZero() {
+			disabledAt = encodeTime(u.DisabledAt)
+		} else {
+			disabledAt = encodeTime(time.Now().UTC())
+		}
+	}
+	tx, err := s.BeginTx(ctx, nil)
+	if err != nil {
+		return proto.UserInfo{}, err
+	}
+	defer tx.Rollback()
+	if strings.TrimSpace(in.Password) != "" {
+		if _, err := tx.ExecContext(ctx, `update users set username = ?, password_hash = ?, tunnel_limit = ?, monthly_traffic_max = ?, default_rate_limit = ?, expires_at = ?, disabled_at = ? where user_id = ?`,
+			username, hashPassword(in.Password), in.TunnelLimit, in.MonthlyTrafficMax, in.DefaultRateLimit, encodeTime(expiresAt), disabledAt, userID); err != nil {
+			return proto.UserInfo{}, err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `update users set username = ?, tunnel_limit = ?, monthly_traffic_max = ?, default_rate_limit = ?, expires_at = ?, disabled_at = ? where user_id = ?`,
+			username, in.TunnelLimit, in.MonthlyTrafficMax, in.DefaultRateLimit, encodeTime(expiresAt), disabledAt, userID); err != nil {
+			return proto.UserInfo{}, err
+		}
+	}
+	if in.Disabled {
+		_, _ = tx.ExecContext(ctx, `update api_tokens set revoked_at = ? where user_id = ? and revoked_at = ''`, encodeTime(time.Now().UTC()), userID)
+		_, _ = tx.ExecContext(ctx, `update tunnels set status = 'closed' where user_id = ? and status = 'active'`, userID)
+	}
+	_, _ = tx.ExecContext(ctx, `update user_entitlements set tunnel_limit = ?, monthly_traffic_max = ?, default_rate_limit = ?, expires_at = ?, updated_at = ? where user_id = ?`,
+		in.TunnelLimit, in.MonthlyTrafficMax, in.DefaultRateLimit, encodeTime(expiresAt), encodeTime(time.Now().UTC()), userID)
+	if err := tx.Commit(); err != nil {
+		return proto.UserInfo{}, err
+	}
+	return s.UserByIDAllowDisabled(ctx, userID)
+}
+
+func (s *Store) DeleteUser(ctx context.Context, userID string) error {
+	tx, err := s.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, _ = tx.ExecContext(ctx, `update api_tokens set revoked_at = ? where user_id = ? and revoked_at = ''`, encodeTime(time.Now().UTC()), userID)
+	_, _ = tx.ExecContext(ctx, `update tunnels set status = 'closed' where user_id = ? and status <> 'closed'`, userID)
+	_, _ = tx.ExecContext(ctx, `delete from user_entitlements where user_id = ?`, userID)
+	res, err := tx.ExecContext(ctx, `delete from users where user_id = ? and role <> ?`, userID, RoleAdmin)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return errors.New("user not found or cannot delete admin")
+	}
+	return tx.Commit()
 }
 
 func (s *Store) UpsertNode(ctx context.Context, in proto.RegisterNodeRequest) error {
@@ -546,6 +670,15 @@ func (s *Store) UpsertNode(ctx context.Context, in proto.RegisterNodeRequest) er
 	return err
 }
 
+func (s *Store) NodeTokenValid(ctx context.Context, nodeID, token string) bool {
+	var tokenHash, disabledAt string
+	err := s.QueryRowContext(ctx, `select token_hash, disabled_at from nodes where node_id = ?`, nodeID).Scan(&tokenHash, &disabledAt)
+	if err != nil || disabledAt != "" {
+		return false
+	}
+	return tokenHash != "" && tokenHash == hashSecret(token)
+}
+
 func (s *Store) ListNodes(ctx context.Context) ([]proto.NodeInfo, error) {
 	return s.listNodes(ctx, nil)
 }
@@ -555,10 +688,13 @@ func (s *Store) ListNodesForUser(ctx context.Context, user *proto.UserInfo) ([]p
 }
 
 func (s *Store) listNodes(ctx context.Context, user *proto.UserInfo) ([]proto.NodeInfo, error) {
-	q := `select node_id, addr, public_domain, region_id, port_start, port_end, last_seen_at from nodes`
+	q := `select node_id, addr, public_domain, region_id, port_start, port_end, last_seen_at, disabled_at from nodes`
 	var args []any
-	if user != nil && user.Role != RoleAdmin && len(user.Regions) > 0 {
-		q += ` where region_id in (` + strings.TrimRight(strings.Repeat("?,", len(user.Regions)), ",") + `)`
+	if user != nil && user.Role != RoleAdmin {
+		if len(user.Regions) == 0 {
+			return []proto.NodeInfo{}, nil
+		}
+		q += ` where disabled_at = '' and region_id in (` + strings.TrimRight(strings.Repeat("?,", len(user.Regions)), ",") + `)`
 		for _, r := range user.Regions {
 			args = append(args, r)
 		}
@@ -569,16 +705,24 @@ func (s *Store) listNodes(ctx context.Context, user *proto.UserInfo) ([]proto.No
 		return nil, err
 	}
 	defer rows.Close()
-	var out []proto.NodeInfo
+	out := []proto.NodeInfo{}
 	for rows.Next() {
 		var n proto.NodeInfo
-		var seen string
-		if err := rows.Scan(&n.NodeID, &n.Addr, &n.PublicDomain, &n.RegionID, &n.PortStart, &n.PortEnd, &seen); err != nil {
+		var seen, disabledAt string
+		if err := rows.Scan(&n.NodeID, &n.Addr, &n.PublicDomain, &n.RegionID, &n.PortStart, &n.PortEnd, &seen, &disabledAt); err != nil {
 			return nil, err
 		}
 		n.LastSeenAt = parseTime(seen)
+		n.DisabledAt = parseTime(disabledAt)
 		n.Capabilities = []string{"tcp", "udp"}
 		n.PublicHost = n.Addr
+		n.Status = "offline"
+		if time.Since(n.LastSeenAt) <= 30*time.Second {
+			n.Status = "online"
+		}
+		if disabledAt != "" {
+			n.Status = "disabled"
+		}
 		if n.PublicDomain != "" {
 			n.PublicHost = n.PublicDomain
 		}
@@ -611,11 +755,17 @@ func (s *Store) CreateTunnel(ctx context.Context, user proto.UserInfo, in proto.
 		return proto.TunnelInfo{}, errors.New("tunnel quota exceeded")
 	}
 	var node proto.NodeInfo
-	var seen string
-	err := s.QueryRowContext(ctx, `select node_id, addr, public_domain, region_id, port_start, port_end, last_seen_at from nodes where node_id = ?`, in.NodeID).
-		Scan(&node.NodeID, &node.Addr, &node.PublicDomain, &node.RegionID, &node.PortStart, &node.PortEnd, &seen)
+	var seen, disabledAt string
+	err := s.QueryRowContext(ctx, `select node_id, addr, public_domain, region_id, port_start, port_end, last_seen_at, disabled_at from nodes where node_id = ?`, in.NodeID).
+		Scan(&node.NodeID, &node.Addr, &node.PublicDomain, &node.RegionID, &node.PortStart, &node.PortEnd, &seen, &disabledAt)
 	if err != nil {
 		return proto.TunnelInfo{}, errors.New("node not found")
+	}
+	if disabledAt != "" {
+		return proto.TunnelInfo{}, errors.New("node disabled")
+	}
+	if time.Since(parseTime(seen)) > 30*time.Second {
+		return proto.TunnelInfo{}, errors.New("node offline")
 	}
 	if user.Role != RoleAdmin && len(user.Regions) > 0 && !contains(user.Regions, node.RegionID) {
 		return proto.TunnelInfo{}, errors.New("node region is not available for current plan")
@@ -678,7 +828,7 @@ func (s *Store) ListTunnels(ctx context.Context, user *proto.UserInfo, nodeID st
 		args = append(args, user.UserID)
 	}
 	if nodeID != "" {
-		q += ` and t.node_id = ? and t.status = 'active'`
+		q += ` and t.node_id = ? and t.status = 'active' and n.disabled_at = ''`
 		args = append(args, nodeID)
 	}
 	q += ` order by t.created_at desc`
@@ -687,7 +837,7 @@ func (s *Store) ListTunnels(ctx context.Context, user *proto.UserInfo, nodeID st
 		return nil, err
 	}
 	defer rows.Close()
-	var out []proto.TunnelInfo
+	out := []proto.TunnelInfo{}
 	for rows.Next() {
 		var t proto.TunnelInfo
 		var exp, created string
@@ -737,7 +887,7 @@ func (s *Store) ListRegions(ctx context.Context) ([]proto.RegionInfo, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []proto.RegionInfo
+	out := []proto.RegionInfo{}
 	for rows.Next() {
 		var r proto.RegionInfo
 		if err := rows.Scan(&r.RegionID, &r.Name); err != nil {
@@ -765,7 +915,7 @@ func (s *Store) ListPlans(ctx context.Context) ([]proto.PlanInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []proto.PlanInfo
+	out := []proto.PlanInfo{}
 	for rows.Next() {
 		var p proto.PlanInfo
 		if err := rows.Scan(&p.PlanID, &p.Name, &p.Days, &p.TunnelLimit, &p.MonthlyTrafficMax, &p.DefaultRateLimit); err != nil {
@@ -856,7 +1006,7 @@ func (s *Store) ListCards(ctx context.Context) ([]proto.RedeemCardInfo, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []proto.RedeemCardInfo
+	out := []proto.RedeemCardInfo{}
 	for rows.Next() {
 		var c proto.RedeemCardInfo
 		var redeemedAt, expiresAt, createdAt string
@@ -869,6 +1019,119 @@ func (s *Store) ListCards(ctx context.Context) ([]proto.RedeemCardInfo, error) {
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) CloseTunnel(ctx context.Context, tunnelID string) error {
+	res, err := s.ExecContext(ctx, `update tunnels set status = 'closed' where tunnel_id = ? and status <> 'closed'`, tunnelID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return errors.New("tunnel not found or already closed")
+	}
+	return nil
+}
+
+func (s *Store) DisableUser(ctx context.Context, userID string) error {
+	res, err := s.ExecContext(ctx, `update users set disabled_at = ? where user_id = ? and disabled_at = ''`, encodeTime(time.Now().UTC()), userID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return errors.New("user not found or already disabled")
+	}
+	_, _ = s.ExecContext(ctx, `update api_tokens set revoked_at = ? where user_id = ? and revoked_at = ''`, encodeTime(time.Now().UTC()), userID)
+	_, _ = s.ExecContext(ctx, `update tunnels set status = 'closed' where user_id = ? and status = 'active'`, userID)
+	return nil
+}
+
+func (s *Store) DisableNode(ctx context.Context, nodeID string) error {
+	res, err := s.ExecContext(ctx, `update nodes set disabled_at = ? where node_id = ? and disabled_at = ''`, encodeTime(time.Now().UTC()), nodeID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return errors.New("node not found or already disabled")
+	}
+	_, _ = s.ExecContext(ctx, `update tunnels set status = 'closed' where node_id = ? and status = 'active'`, nodeID)
+	return nil
+}
+
+func (s *Store) RevokeToken(ctx context.Context, token string) error {
+	res, err := s.ExecContext(ctx, `update api_tokens set revoked_at = ? where token_hash = ? and revoked_at = ''`, encodeTime(time.Now().UTC()), hashSecret(token))
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return errors.New("session not found or already revoked")
+	}
+	return nil
+}
+
+func (s *Store) ListSessions(ctx context.Context, userID string) ([]proto.SessionInfo, error) {
+	rows, err := s.QueryContext(ctx, `select token_hash, expires_at, created_at, revoked_at, ip, user_agent from api_tokens where user_id = ? order by created_at desc`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []proto.SessionInfo{}
+	for rows.Next() {
+		var sess proto.SessionInfo
+		var expiresAt, createdAt, revokedAt string
+		if err := rows.Scan(&sess.TokenHash, &expiresAt, &createdAt, &revokedAt, &sess.IP, &sess.UserAgent); err != nil {
+			return nil, err
+		}
+		if len(sess.TokenHash) > 12 {
+			sess.TokenHash = sess.TokenHash[:12]
+		}
+		sess.ExpiresAt = parseTime(expiresAt)
+		sess.CreatedAt = parseTime(createdAt)
+		sess.RevokedAt = parseTime(revokedAt)
+		out = append(out, sess)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AddAuditLog(ctx context.Context, in proto.AuditLogInfo) error {
+	if in.LogID == "" {
+		in.LogID = newID("log")
+	}
+	if in.CreatedAt.IsZero() {
+		in.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.ExecContext(ctx, `insert into audit_logs(log_id, actor_id, actor_name, action, target, ip, user_agent, created_at) values(?,?,?,?,?,?,?,?)`,
+		in.LogID, in.ActorID, in.ActorName, in.Action, in.Target, in.IP, in.UserAgent, encodeTime(in.CreatedAt))
+	return err
+}
+
+func (s *Store) ListAuditLogs(ctx context.Context, limit int) ([]proto.AuditLogInfo, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := s.QueryContext(ctx, `select log_id, actor_id, actor_name, action, target, ip, user_agent, created_at from audit_logs order by created_at desc limit ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []proto.AuditLogInfo{}
+	for rows.Next() {
+		var log proto.AuditLogInfo
+		var createdAt string
+		if err := rows.Scan(&log.LogID, &log.ActorID, &log.ActorName, &log.Action, &log.Target, &log.IP, &log.UserAgent, &createdAt); err != nil {
+			return nil, err
+		}
+		log.CreatedAt = parseTime(createdAt)
+		out = append(out, log)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) Ping(ctx context.Context) error {
+	return s.db.PingContext(ctx)
 }
 
 func (s *Store) RedeemCard(ctx context.Context, user proto.UserInfo, code string) (proto.EntitlementInfo, error) {
@@ -933,6 +1196,21 @@ func (s *Store) RedeemCard(ctx context.Context, user proto.UserInfo, code string
 func hashSecret(v string) string {
 	sum := sha256.Sum256([]byte(v))
 	return hex.EncodeToString(sum[:])
+}
+
+func hashPassword(v string) string {
+	out, err := bcrypt.GenerateFromPassword([]byte(v), bcrypt.DefaultCost)
+	if err != nil {
+		return hashSecret(v)
+	}
+	return string(out)
+}
+
+func checkPassword(hash, plain string) bool {
+	if strings.HasPrefix(hash, "$2") {
+		return bcrypt.CompareHashAndPassword([]byte(hash), []byte(plain)) == nil
+	}
+	return hash == hashSecret(plain)
 }
 
 func newToken() string {

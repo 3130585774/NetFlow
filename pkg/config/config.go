@@ -15,6 +15,7 @@ type App struct {
 	Center   Center   `yaml:"center"`
 	Node     Node     `yaml:"node"`
 	Database Database `yaml:"database"`
+	Security Security `yaml:"security"`
 }
 
 type Center struct {
@@ -47,6 +48,10 @@ type Node struct {
 	PortStart    int    `yaml:"port_start"`
 	PortEnd      int    `yaml:"port_end"`
 	Token        string `yaml:"token"`
+}
+
+type Security struct {
+	RejectDefaultSecrets bool `yaml:"reject_default_secrets"`
 }
 
 func DefaultApp() App {
@@ -206,6 +211,25 @@ func (c App) Validate() error {
 	}
 	if c.Node.Token == "" {
 		return errors.New("node.token is required")
+	}
+	return nil
+}
+
+func (c App) ValidateProductionSecrets() error {
+	if !c.Security.RejectDefaultSecrets {
+		return nil
+	}
+	if c.Center.AdminToken == "change-me" {
+		return errors.New("center.admin_token must be changed when security.reject_default_secrets is true")
+	}
+	if c.Center.AdminUser == "admin" && c.Center.AdminPassword == "admin" {
+		return errors.New("center.admin_password must be changed when security.reject_default_secrets is true")
+	}
+	if c.Node.Token == "change-me" {
+		return errors.New("node.token must be changed when security.reject_default_secrets is true")
+	}
+	if c.Database.Password == "housevhub" && c.Database.DSN == "" {
+		return errors.New("database.password must be changed when security.reject_default_secrets is true")
 	}
 	return nil
 }

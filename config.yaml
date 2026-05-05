@@ -11,7 +11,7 @@ database:
   port: "5433"
   user: "housevhub"
   password: "housevhub"
-  name: "housevhub"
+  name: "netflow"
   sslmode: "disable"
   connect_timeout: "5"
 
@@ -25,3 +25,6 @@ node:
   port_start: 20000
   port_end: 30000
   token: "change-me"
+
+security:
+  reject_default_secrets: false

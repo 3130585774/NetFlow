@@ -5,7 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
-    "build": "vite build",
+    "prebuild": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run build:login && npm run build:customer && npm run build:admin",
+    "build:login": "vite build --config vite.login.config.js",
+    "build:customer": "vite build --config vite.customer.config.js",
+    "build:admin": "vite build --config vite.admin.config.js",
     "preview": "vite preview --host 0.0.0.0"
   },
   "dependencies": {
