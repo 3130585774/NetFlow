@@ -407,6 +407,7 @@ type tuiModel struct {
 	center       string
 	tr           i18n.T
 	step         int
+	width        int
 	loginInputs  []textinput.Model
 	createInputs []textinput.Model
 	redeemInput  textinput.Model
@@ -436,6 +437,21 @@ const (
 	tuiStepRedeem
 )
 
+var (
+	tuiAccent     = lipgloss.Color("43")
+	tuiMuted      = lipgloss.Color("245")
+	tuiDanger     = lipgloss.Color("196")
+	tuiPanelStyle = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("238")).Padding(1, 2)
+	tuiTitleStyle = lipgloss.NewStyle().Bold(true).Foreground(tuiAccent)
+	tuiSubtle     = lipgloss.NewStyle().Foreground(tuiMuted)
+	tuiErrorStyle = lipgloss.NewStyle().Foreground(tuiDanger).Border(lipgloss.RoundedBorder()).BorderForeground(tuiDanger).Padding(0, 1)
+	tuiHelpStyle  = lipgloss.NewStyle().Foreground(tuiMuted)
+	tuiChipStyle  = lipgloss.NewStyle().Border(lipgloss.NormalBorder()).BorderForeground(lipgloss.Color("239")).Padding(0, 1)
+	tuiActiveChip = lipgloss.NewStyle().Foreground(lipgloss.Color("16")).Background(tuiAccent).Padding(0, 1).Bold(true)
+	tuiMenuStyle  = lipgloss.NewStyle().Padding(0, 1)
+	tuiMenuActive = lipgloss.NewStyle().Foreground(lipgloss.Color("16")).Background(tuiAccent).Padding(0, 1).Bold(true)
+)
+
 func newTUIModel(center string, tr i18n.T) tuiModel {
 	loginLabels := []string{
 		tr.Text("username", "用户名"),
@@ -446,6 +462,8 @@ func newTUIModel(center string, tr i18n.T) tuiModel {
 		ti := textinput.New()
 		ti.Placeholder = label
 		ti.CharLimit = 128
+		ti.PromptStyle = lipgloss.NewStyle().Foreground(tuiAccent)
+		ti.TextStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("250"))
 		if i == 0 {
 			ti.Focus()
 		}
@@ -464,6 +482,8 @@ func newTUIModel(center string, tr i18n.T) tuiModel {
 		ti := textinput.New()
 		ti.Placeholder = label
 		ti.CharLimit = 128
+		ti.PromptStyle = lipgloss.NewStyle().Foreground(tuiAccent)
+		ti.TextStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("250"))
 		if i == 0 {
 			ti.SetValue("127.0.0.1:8080")
 		}
@@ -478,6 +498,8 @@ func newTUIModel(center string, tr i18n.T) tuiModel {
 	redeemInput := textinput.New()
 	redeemInput.Placeholder = tr.Text("redeem card code", "卡密")
 	redeemInput.CharLimit = 128
+	redeemInput.PromptStyle = lipgloss.NewStyle().Foreground(tuiAccent)
+	redeemInput.TextStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("250"))
 	return tuiModel{center: center, tr: tr, loginInputs: loginInputs, createInputs: createInputs, redeemInput: redeemInput, selectedNode: -1, status: tr.Text("login to NetFlow center", "登录 NetFlow 中心端")}
 }
 
@@ -485,6 +507,9 @@ func (m tuiModel) Init() tea.Cmd { return textinput.Blink }
 
 func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		return m, nil
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "ctrl+c", "esc":
@@ -719,76 +744,137 @@ func (m tuiModel) stopAll() {
 }
 
 func (m tuiModel) View() string {
-	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("63")).Render(m.tr.Text("NetFlow Client", "NetFlow 客户端"))
+	title := tuiTitleStyle.Render("◆ " + m.tr.Text("NetFlow Client", "NetFlow 客户端"))
 	var b strings.Builder
-	b.WriteString(title + "\n\n")
+	b.WriteString(title + "  " + tuiSubtle.Render(m.center) + "\n")
 	if m.err != "" {
-		b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("196")).Render(m.err) + "\n\n")
+		b.WriteString("\n" + tuiErrorStyle.Render(m.err) + "\n")
 	}
-	b.WriteString(m.status + "\n\n")
+	b.WriteString("\n" + m.statusLine() + "\n\n")
 	switch m.step {
 	case tuiStepLogin:
+		var body strings.Builder
 		for _, in := range m.loginInputs {
-			b.WriteString(in.View() + "\n")
+			body.WriteString(in.View() + "\n")
 		}
-		b.WriteString("\n" + m.tr.Text("enter login, tab switch, esc quit", "回车登录，Tab 切换，Esc 退出") + "\n")
+		body.WriteString("\n" + tuiHelpStyle.Render(m.tr.Text("enter login, tab switch, esc quit", "回车登录，Tab 切换，Esc 退出")) + "\n")
+		b.WriteString(m.panel(m.tr.Text("Login", "登录"), body.String()))
 	case tuiStepDashboard:
-		b.WriteString(fmt.Sprintf("%s: %s · %s\n", m.tr.Text("account", "账号"), m.user.Username, m.user.PlanID))
-		b.WriteString(fmt.Sprintf("%s: %d\n\n", m.tr.Text("running local relays", "本地运行隧道"), len(m.active)))
+		var left strings.Builder
+		left.WriteString(tuiSubtle.Render(m.tr.Text("account", "账号")) + "\n")
+		left.WriteString(fmt.Sprintf("%s  %s\n\n", m.user.Username, m.planLabel()))
 		for i, item := range m.menuItems() {
-			cursor := "  "
+			line := "  " + item + "  "
 			if i == m.menuIndex {
-				cursor = "> "
+				line = tuiMenuActive.Render("  " + item + "  ")
+			} else {
+				line = tuiMenuStyle.Render(line)
 			}
-			b.WriteString(cursor + item + "\n")
+			left.WriteString(line + "\n")
 		}
-		b.WriteString("\n" + m.tr.Text("active tunnels", "活动隧道") + "\n")
+		left.WriteString("\n" + tuiHelpStyle.Render(m.tr.Text("enter select, c create, r refresh, x stop relays, esc quit", "回车选择，c 创建，r 刷新，x 停止转发，Esc 退出")) + "\n")
+		var right strings.Builder
+		right.WriteString(tuiSubtle.Render(fmt.Sprintf("%s %d", m.tr.Text("running local relays", "本地运行隧道"), len(m.active))) + "\n\n")
 		if len(m.active) == 0 {
-			b.WriteString("  " + m.tr.Text("none", "暂无") + "\n")
+			right.WriteString(tuiSubtle.Render(m.tr.Text("no local relay is running", "暂无本地运行的转发")) + "\n")
 		}
 		for _, active := range m.active {
 			t := active.Tunnel
-			b.WriteString(fmt.Sprintf("  %s %s %s:%d -> %s %s=%s\n", t.TunnelID, strings.ToUpper(t.Protocol), t.PublicHost, t.ExternalPort, t.TargetAddr, m.tr.Text("limit", "限速"), formatRate(t.RateLimitBPS)))
+			right.WriteString(m.tunnelLine(t) + "\n")
 		}
-		b.WriteString("\n" + m.tr.Text("enter select, c create, r refresh, x stop relays, esc quit", "回车选择，c 创建，r 刷新，x 停止转发，Esc 退出") + "\n")
+		if m.width > 0 && m.width < 96 {
+			b.WriteString(m.panelWidth(m.tr.Text("Menu", "菜单"), left.String(), max(46, m.width-4)))
+			b.WriteString("\n\n")
+			b.WriteString(m.panelWidth(m.tr.Text("Active Tunnels", "活动隧道"), right.String(), max(46, m.width-4)))
+		} else {
+			b.WriteString(lipgloss.JoinHorizontal(lipgloss.Top,
+				m.panelWidth(m.tr.Text("Menu", "菜单"), left.String(), 34),
+				"  ",
+				m.panelWidth(m.tr.Text("Active Tunnels", "活动隧道"), right.String(), 64),
+			))
+		}
 	case tuiStepCreate:
+		var body strings.Builder
 		for _, in := range m.createInputs {
-			b.WriteString(in.View() + "\n")
+			body.WriteString(in.View() + "\n")
 		}
-		protoCursor := "  "
+		protoLabel := tuiSubtle.Render(m.tr.Text("protocol", "协议"))
 		if m.focus == 3 {
-			protoCursor = "> "
+			protoLabel = tuiTitleStyle.Render(m.tr.Text("protocol", "协议"))
 		}
-		b.WriteString(fmt.Sprintf("%s%s: [%s] [%s]\n", protoCursor, m.tr.Text("protocol", "协议"), selectedMark(m.protocol == 0, "TCP"), selectedMark(m.protocol == 1, "UDP")))
-		nodeCursor := "  "
+		body.WriteString(fmt.Sprintf("%s  %s %s\n\n", protoLabel, protocolChip(m.protocol == 0, "TCP"), protocolChip(m.protocol == 1, "UDP")))
+		nodeTitle := tuiSubtle.Render(m.tr.Text("node", "节点"))
 		if m.focus == 4 {
-			nodeCursor = "> "
+			nodeTitle = tuiTitleStyle.Render(m.tr.Text("node", "节点"))
 		}
-		b.WriteString("\n" + nodeCursor + m.tr.Text("node", "节点") + "\n")
+		body.WriteString(nodeTitle + "\n")
 		for i, n := range m.probed {
-			cursor := "  "
-			if i == m.selectedNode {
-				cursor = "> "
-			}
-			if n.Err != nil {
-				b.WriteString(fmt.Sprintf("%s%s %s %s\n", cursor, n.Node.NodeID, n.Node.Addr, m.tr.Text("unreachable", "不可达")))
-			} else {
-				b.WriteString(fmt.Sprintf("%s%s %s %s=%s\n", cursor, n.Node.NodeID, n.Node.Addr, m.tr.Text("latency", "延迟"), n.Latency))
-			}
+			body.WriteString(m.nodeLine(i, n) + "\n")
 		}
-		b.WriteString("\n" + m.tr.Text("tab switch fields, left/right choose protocol, up/down choose node, enter create, esc back", "Tab 切换，左右键选择协议，上下键选择节点，回车创建，Esc 返回") + "\n")
+		body.WriteString("\n" + tuiHelpStyle.Render(m.tr.Text("tab switch fields, left/right choose protocol, up/down choose node, enter create, esc back", "Tab 切换，左右键选择协议，上下键选择节点，回车创建，Esc 返回")) + "\n")
+		b.WriteString(m.panel(m.tr.Text("Create Tunnel", "创建隧道"), body.String()))
 	case tuiStepRedeem:
-		b.WriteString(m.redeemInput.View() + "\n")
-		b.WriteString("\n" + m.tr.Text("enter redeem, esc back", "回车兑换，Esc 返回") + "\n")
+		body := m.redeemInput.View() + "\n\n" + tuiHelpStyle.Render(m.tr.Text("enter redeem, esc back", "回车兑换，Esc 返回")) + "\n"
+		b.WriteString(m.panel(m.tr.Text("Redeem Card", "兑换卡密"), body))
 	}
 	return b.String()
 }
 
-func selectedMark(selected bool, label string) string {
-	if selected {
-		return "✓ " + label
+func (m tuiModel) statusLine() string {
+	return tuiChipStyle.BorderForeground(tuiAccent).Render("●") + " " + m.status
+}
+
+func (m tuiModel) panel(title, body string) string {
+	width := 76
+	if m.width > 0 && m.width < 92 {
+		width = max(46, m.width-4)
 	}
-	return "  " + label
+	return m.panelWidth(title, body, width)
+}
+
+func (m tuiModel) panelWidth(title, body string, width int) string {
+	header := tuiTitleStyle.Render(title)
+	return tuiPanelStyle.Width(width).Render(header + "\n\n" + strings.TrimRight(body, "\n"))
+}
+
+func (m tuiModel) planLabel() string {
+	if m.user.PlanID == "" {
+		return tuiChipStyle.Render(m.tr.Text("no plan", "未开通套餐"))
+	}
+	return tuiActiveChip.Render(m.user.PlanID)
+}
+
+func (m tuiModel) tunnelLine(t proto.TunnelInfo) string {
+	public := fmt.Sprintf("%s:%d", t.PublicHost, t.ExternalPort)
+	return fmt.Sprintf("%s %s\n  %s %s %s",
+		tuiActiveChip.Render(strings.ToUpper(t.Protocol)),
+		public,
+		tuiSubtle.Render(t.TunnelID),
+		t.TargetAddr,
+		tuiSubtle.Render(formatRate(t.RateLimitBPS)),
+	)
+}
+
+func (m tuiModel) nodeLine(i int, n probedNode) string {
+	prefix := "  "
+	if i == m.selectedNode {
+		prefix = tuiActiveChip.Render(">")
+	}
+	if n.Err != nil {
+		return fmt.Sprintf("%s %s %s %s", prefix, tuiSubtle.Render(n.Node.NodeID), n.Node.Addr, lipgloss.NewStyle().Foreground(tuiDanger).Render(m.tr.Text("unreachable", "不可达")))
+	}
+	latStyle := lipgloss.NewStyle().Foreground(tuiAccent)
+	if n.Latency > 200*time.Millisecond {
+		latStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+	}
+	return fmt.Sprintf("%s %s %s %s", prefix, n.Node.NodeID, tuiSubtle.Render(n.Node.Addr), latStyle.Render(n.Latency.String()))
+}
+
+func protocolChip(selected bool, label string) string {
+	if selected {
+		return tuiActiveChip.Render(label)
+	}
+	return tuiChipStyle.Render(label)
 }
 
 func formatRate(v int64) string {
