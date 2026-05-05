@@ -327,8 +327,32 @@ func fetchNodes(center, token string) ([]proto.NodeInfo, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		var api proto.APIResponse
+		_ = json.NewDecoder(resp.Body).Decode(&api)
+		return nil, fmt.Errorf("fetch nodes failed: status=%d error=%s", resp.StatusCode, api.Error)
+	}
 	var nodes []proto.NodeInfo
 	return nodes, json.NewDecoder(resp.Body).Decode(&nodes)
+}
+
+func fetchTunnels(center, token string) ([]proto.TunnelInfo, error) {
+	req, _ := http.NewRequest(http.MethodGet, center+"/api/tunnels", nil)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		var api proto.APIResponse
+		_ = json.NewDecoder(resp.Body).Decode(&api)
+		return nil, fmt.Errorf("fetch tunnels failed: status=%d error=%s", resp.StatusCode, api.Error)
+	}
+	var tunnels []proto.TunnelInfo
+	return tunnels, json.NewDecoder(resp.Body).Decode(&tunnels)
 }
 func probeNodes(nodes []proto.NodeInfo) []probedNode {
 	out := make([]probedNode, 0, len(nodes))
@@ -383,28 +407,42 @@ type tuiModel struct {
 	center       string
 	tr           i18n.T
 	step         int
-	inputs       []textinput.Model
+	loginInputs  []textinput.Model
+	createInputs []textinput.Model
+	redeemInput  textinput.Model
 	focus        int
+	menuIndex    int
+	protocol     int
 	token        string
 	user         proto.UserInfo
 	nodes        []proto.NodeInfo
 	probed       []probedNode
 	selectedNode int
-	tunnel       proto.TunnelInfo
+	tunnels      []proto.TunnelInfo
+	active       []activeTunnel
 	err          string
 	status       string
 }
 
+type activeTunnel struct {
+	Tunnel proto.TunnelInfo
+	Cancel context.CancelFunc
+}
+
+const (
+	tuiStepLogin = iota
+	tuiStepDashboard
+	tuiStepCreate
+	tuiStepRedeem
+)
+
 func newTUIModel(center string, tr i18n.T) tuiModel {
-	labels := []string{
+	loginLabels := []string{
 		tr.Text("username", "用户名"),
 		tr.Text("password", "密码"),
-		tr.Text("local target", "本地目标"),
-		tr.Text("protocol", "协议"),
-		tr.Text("client id", "客户端 ID"),
 	}
-	inputs := make([]textinput.Model, len(labels))
-	for i, label := range labels {
+	loginInputs := make([]textinput.Model, len(loginLabels))
+	for i, label := range loginLabels {
 		ti := textinput.New()
 		ti.Placeholder = label
 		ti.CharLimit = 128
@@ -414,18 +452,33 @@ func newTUIModel(center string, tr i18n.T) tuiModel {
 		if i == 1 {
 			ti.EchoMode = textinput.EchoPassword
 		}
-		if i == 2 {
+		loginInputs[i] = ti
+	}
+	createLabels := []string{
+		tr.Text("local target", "本地目标"),
+		tr.Text("client id", "客户端 ID"),
+		tr.Text("external port", "公网端口"),
+	}
+	createInputs := make([]textinput.Model, len(createLabels))
+	for i, label := range createLabels {
+		ti := textinput.New()
+		ti.Placeholder = label
+		ti.CharLimit = 128
+		if i == 0 {
 			ti.SetValue("127.0.0.1:8080")
 		}
-		if i == 3 {
-			ti.SetValue("tcp")
-		}
-		if i == 4 {
+		if i == 1 {
 			ti.SetValue("client-tui")
 		}
-		inputs[i] = ti
+		if i == 2 {
+			ti.SetValue("0")
+		}
+		createInputs[i] = ti
 	}
-	return tuiModel{center: center, tr: tr, inputs: inputs, status: tr.Text("login to NetFlow center", "登录 NetFlow 中心端")}
+	redeemInput := textinput.New()
+	redeemInput.Placeholder = tr.Text("redeem card code", "卡密")
+	redeemInput.CharLimit = 128
+	return tuiModel{center: center, tr: tr, loginInputs: loginInputs, createInputs: createInputs, redeemInput: redeemInput, selectedNode: -1, status: tr.Text("login to NetFlow center", "登录 NetFlow 中心端")}
 }
 
 func (m tuiModel) Init() tea.Cmd { return textinput.Blink }
@@ -435,78 +488,234 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "ctrl+c", "esc":
+			if m.step != tuiStepDashboard && m.step != tuiStepLogin {
+				m.step = tuiStepDashboard
+				m.focus = 0
+				m.err = ""
+				m.status = m.tr.Text("back to dashboard", "已返回主菜单")
+				return m, nil
+			}
+			m.stopAll()
 			return m, tea.Quit
 		case "up", "k":
-			if m.step == 1 {
+			if m.step == tuiStepDashboard {
+				m.menuIndex = (m.menuIndex - 1 + len(m.menuItems())) % len(m.menuItems())
+				return m, nil
+			}
+			if m.step == tuiStepCreate && m.focus == 4 {
 				m.selectedNode = m.prevReachableNode(m.selectedNode)
 				return m, nil
 			}
 		case "down", "j":
-			if m.step == 1 {
+			if m.step == tuiStepDashboard {
+				m.menuIndex = (m.menuIndex + 1) % len(m.menuItems())
+				return m, nil
+			}
+			if m.step == tuiStepCreate && m.focus == 4 {
 				m.selectedNode = m.nextReachableNode(m.selectedNode)
 				return m, nil
 			}
-		case "tab", "shift+tab":
-			if m.step != 0 {
+		case "left", "right", " ":
+			if m.step == tuiStepCreate && m.focus == 3 {
+				m.protocol = 1 - m.protocol
 				return m, nil
 			}
-			m.inputs[m.focus].Blur()
+		case "tab", "shift+tab":
+			if m.step == tuiStepLogin {
+				m.loginInputs[m.focus].Blur()
+				if msg.String() == "shift+tab" {
+					m.focus--
+					if m.focus < 0 {
+						m.focus = len(m.loginInputs) - 1
+					}
+				} else {
+					m.focus = (m.focus + 1) % len(m.loginInputs)
+				}
+				m.loginInputs[m.focus].Focus()
+				return m, nil
+			}
+			if m.step != tuiStepCreate {
+				return m, nil
+			}
+			if m.focus < len(m.createInputs) {
+				m.createInputs[m.focus].Blur()
+			}
 			if msg.String() == "shift+tab" {
 				m.focus--
 				if m.focus < 0 {
-					m.focus = len(m.inputs) - 1
+					m.focus = 4
 				}
 			} else {
-				m.focus = (m.focus + 1) % len(m.inputs)
+				m.focus = (m.focus + 1) % 5
 			}
-			m.inputs[m.focus].Focus()
+			if m.focus < len(m.createInputs) {
+				m.createInputs[m.focus].Focus()
+			}
 			return m, nil
 		case "enter":
-			if m.step == 0 {
-				out, err := login(m.center, m.inputs[0].Value(), m.inputs[1].Value())
-				if err != nil {
-					m.err = err.Error()
-					return m, nil
-				}
-				m.token, m.user, m.step, m.err = out.Token, out.User, 1, ""
-				nodes, err := fetchNodes(m.center, m.token)
-				if err != nil {
-					m.err = err.Error()
-					return m, nil
-				}
-				m.nodes = nodes
-				m.probed = probeNodes(nodes)
-				m.selectedNode = firstReachableNode(m.probed)
-				m.status = m.tr.Text("fastest node selected by default; use up/down to choose another", "默认选择延迟最低节点；可用上下键切换")
+			var cmd tea.Cmd
+			m, cmd = m.handleEnter()
+			return m, cmd
+		case "r":
+			if m.step == tuiStepDashboard {
+				m.refreshAfterLogin()
 				return m, nil
 			}
-			if m.step == 1 {
-				if m.selectedNode < 0 || m.selectedNode >= len(m.probed) || m.probed[m.selectedNode].Err != nil {
-					m.err = m.tr.Text("no reachable node", "没有可用节点")
-					return m, nil
-				}
-				selected := m.probed[m.selectedNode]
-				t, err := createTunnel(m.center, m.token, proto.CreateTunnelRequest{ClientID: m.inputs[4].Value(), NodeID: selected.Node.NodeID, Protocol: strings.ToLower(m.inputs[3].Value()), TargetAddr: m.inputs[2].Value()})
-				if err != nil {
-					m.err = err.Error()
-					return m, nil
-				}
-				m.tunnel, m.step, m.err = t, 2, ""
-				m.status = m.tr.Text("relay running; keep this window open", "转发运行中；请保持此窗口打开")
-				go runTunnelClient(context.Background(), t.TunnelID, t.TunnelSecret, selected.Node.Addr, t.TargetAddr, 4, false)
+		case "c":
+			if m.step == tuiStepDashboard {
+				m.prepareCreate()
+				return m, nil
+			}
+		case "x":
+			if m.step == tuiStepDashboard {
+				m.stopAll()
+				m.active = nil
+				m.status = m.tr.Text("all local relays stopped", "已停止所有本地转发")
 				return m, nil
 			}
 		}
 	}
 	var cmds []tea.Cmd
-	if m.step == 0 {
-		for i := range m.inputs {
+	if m.step == tuiStepLogin {
+		for i := range m.loginInputs {
 			var cmd tea.Cmd
-			m.inputs[i], cmd = m.inputs[i].Update(msg)
+			m.loginInputs[i], cmd = m.loginInputs[i].Update(msg)
 			cmds = append(cmds, cmd)
 		}
 	}
+	if m.step == tuiStepCreate {
+		for i := range m.createInputs {
+			var cmd tea.Cmd
+			m.createInputs[i], cmd = m.createInputs[i].Update(msg)
+			cmds = append(cmds, cmd)
+		}
+	}
+	if m.step == tuiStepRedeem {
+		var cmd tea.Cmd
+		m.redeemInput, cmd = m.redeemInput.Update(msg)
+		cmds = append(cmds, cmd)
+	}
 	return m, tea.Batch(cmds...)
+}
+
+func (m tuiModel) handleEnter() (tuiModel, tea.Cmd) {
+	switch m.step {
+	case tuiStepLogin:
+		out, err := login(m.center, m.loginInputs[0].Value(), m.loginInputs[1].Value())
+		if err != nil {
+			m.err = err.Error()
+			return m, nil
+		}
+		m.token, m.user, m.step, m.err = out.Token, out.User, tuiStepDashboard, ""
+		m.refreshAfterLogin()
+		m.status = m.tr.Text("choose an action", "选择一个操作")
+		return m, nil
+	case tuiStepDashboard:
+		switch m.menuIndex {
+		case 0:
+			m.prepareCreate()
+		case 1:
+			m.step = tuiStepRedeem
+			m.redeemInput.Focus()
+			m.status = m.tr.Text("enter card code", "输入卡密")
+		case 2:
+			m.refreshAfterLogin()
+		case 3:
+			m.stopAll()
+			return m, tea.Quit
+		}
+	case tuiStepCreate:
+		if m.selectedNode < 0 || m.selectedNode >= len(m.probed) || m.probed[m.selectedNode].Err != nil {
+			m.err = m.tr.Text("no reachable node", "没有可用节点")
+			return m, nil
+		}
+		selected := m.probed[m.selectedNode]
+		extPort := 0
+		if raw := strings.TrimSpace(m.createInputs[2].Value()); raw != "" && raw != "0" {
+			if _, err := fmt.Sscanf(raw, "%d", &extPort); err != nil {
+				m.err = m.tr.Text("external port must be a number", "公网端口必须是数字")
+				return m, nil
+			}
+		}
+		t, err := createTunnel(m.center, m.token, proto.CreateTunnelRequest{ClientID: m.createInputs[1].Value(), NodeID: selected.Node.NodeID, Protocol: m.protocolValue(), TargetAddr: m.createInputs[0].Value(), ExternalPort: extPort})
+		if err != nil {
+			m.err = err.Error()
+			return m, nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		go runTunnelClient(ctx, t.TunnelID, t.TunnelSecret, selected.Node.Addr, t.TargetAddr, 4, false)
+		m.active = append(m.active, activeTunnel{Tunnel: t, Cancel: cancel})
+		m.tunnels = append([]proto.TunnelInfo{t}, m.tunnels...)
+		m.step, m.focus, m.err = tuiStepDashboard, 0, ""
+		m.status = fmt.Sprintf("%s: %s", m.tr.Text("tunnel running", "隧道运行中"), publicAddr(t.PublicHost, t.ExternalPort))
+	case tuiStepRedeem:
+		ent, err := redeemCard(m.center, m.token, m.redeemInput.Value())
+		if err != nil {
+			m.err = err.Error()
+			return m, nil
+		}
+		m.redeemInput.SetValue("")
+		m.redeemInput.Blur()
+		m.step, m.err = tuiStepDashboard, ""
+		m.status = fmt.Sprintf("%s: %s", m.tr.Text("card redeemed", "卡密兑换成功"), ent.PlanID)
+		m.refreshAfterLogin()
+	}
+	return m, nil
+}
+
+func (m *tuiModel) refreshAfterLogin() {
+	nodes, err := fetchNodes(m.center, m.token)
+	if err != nil {
+		m.err = err.Error()
+		return
+	}
+	tunnels, err := fetchTunnels(m.center, m.token)
+	if err != nil {
+		m.err = err.Error()
+		return
+	}
+	m.nodes = nodes
+	m.tunnels = tunnels
+	m.probed = probeNodes(nodes)
+	m.selectedNode = firstReachableNode(m.probed)
+	m.err = ""
+	m.status = m.tr.Text("data refreshed", "数据已刷新")
+}
+
+func (m *tuiModel) prepareCreate() {
+	for i := range m.createInputs {
+		m.createInputs[i].Blur()
+	}
+	m.focus = 0
+	m.createInputs[0].Focus()
+	m.selectedNode = firstReachableNode(m.probed)
+	m.step = tuiStepCreate
+	m.err = ""
+	m.status = m.tr.Text("fill target, choose protocol and node, enter to create", "填写目标，选择协议和节点，回车创建")
+}
+
+func (m tuiModel) protocolValue() string {
+	if m.protocol == 1 {
+		return "udp"
+	}
+	return "tcp"
+}
+
+func (m tuiModel) menuItems() []string {
+	return []string{
+		m.tr.Text("create tunnel", "创建隧道"),
+		m.tr.Text("redeem card", "兑换卡密"),
+		m.tr.Text("refresh", "刷新数据"),
+		m.tr.Text("quit", "退出"),
+	}
+}
+
+func (m tuiModel) stopAll() {
+	for _, active := range m.active {
+		if active.Cancel != nil {
+			active.Cancel()
+		}
+	}
 }
 
 func (m tuiModel) View() string {
@@ -518,13 +727,44 @@ func (m tuiModel) View() string {
 	}
 	b.WriteString(m.status + "\n\n")
 	switch m.step {
-	case 0:
-		for _, in := range m.inputs {
+	case tuiStepLogin:
+		for _, in := range m.loginInputs {
 			b.WriteString(in.View() + "\n")
 		}
 		b.WriteString("\n" + m.tr.Text("enter login, tab switch, esc quit", "回车登录，Tab 切换，Esc 退出") + "\n")
-	case 1:
-		b.WriteString(m.tr.Text("available nodes:", "可用节点:") + "\n")
+	case tuiStepDashboard:
+		b.WriteString(fmt.Sprintf("%s: %s · %s\n", m.tr.Text("account", "账号"), m.user.Username, m.user.PlanID))
+		b.WriteString(fmt.Sprintf("%s: %d\n\n", m.tr.Text("running local relays", "本地运行隧道"), len(m.active)))
+		for i, item := range m.menuItems() {
+			cursor := "  "
+			if i == m.menuIndex {
+				cursor = "> "
+			}
+			b.WriteString(cursor + item + "\n")
+		}
+		b.WriteString("\n" + m.tr.Text("active tunnels", "活动隧道") + "\n")
+		if len(m.active) == 0 {
+			b.WriteString("  " + m.tr.Text("none", "暂无") + "\n")
+		}
+		for _, active := range m.active {
+			t := active.Tunnel
+			b.WriteString(fmt.Sprintf("  %s %s %s:%d -> %s %s=%s\n", t.TunnelID, strings.ToUpper(t.Protocol), t.PublicHost, t.ExternalPort, t.TargetAddr, m.tr.Text("limit", "限速"), formatRate(t.RateLimitBPS)))
+		}
+		b.WriteString("\n" + m.tr.Text("enter select, c create, r refresh, x stop relays, esc quit", "回车选择，c 创建，r 刷新，x 停止转发，Esc 退出") + "\n")
+	case tuiStepCreate:
+		for _, in := range m.createInputs {
+			b.WriteString(in.View() + "\n")
+		}
+		protoCursor := "  "
+		if m.focus == 3 {
+			protoCursor = "> "
+		}
+		b.WriteString(fmt.Sprintf("%s%s: [%s] [%s]\n", protoCursor, m.tr.Text("protocol", "协议"), selectedMark(m.protocol == 0, "TCP"), selectedMark(m.protocol == 1, "UDP")))
+		nodeCursor := "  "
+		if m.focus == 4 {
+			nodeCursor = "> "
+		}
+		b.WriteString("\n" + nodeCursor + m.tr.Text("node", "节点") + "\n")
 		for i, n := range m.probed {
 			cursor := "  "
 			if i == m.selectedNode {
@@ -536,15 +776,26 @@ func (m tuiModel) View() string {
 				b.WriteString(fmt.Sprintf("%s%s %s %s=%s\n", cursor, n.Node.NodeID, n.Node.Addr, m.tr.Text("latency", "延迟"), n.Latency))
 			}
 		}
-		b.WriteString("\n" + m.tr.Text("up/down choose node, enter create tunnel", "上下键选择节点，回车创建隧道") + "\n")
-	case 2:
-		b.WriteString(fmt.Sprintf("%s: %s:%d\n", m.tr.Text("public", "公网地址"), m.tunnel.PublicHost, m.tunnel.ExternalPort))
-		b.WriteString(fmt.Sprintf("%s: %s\n", m.tr.Text("target", "目标"), m.tunnel.TargetAddr))
-		b.WriteString(fmt.Sprintf("%s: %s\n", m.tr.Text("protocol", "协议"), m.tunnel.Protocol))
-		b.WriteString(fmt.Sprintf("%s: %d B/s\n", m.tr.Text("rate limit", "限速"), m.tunnel.RateLimitBPS))
-		b.WriteString("\n" + m.tr.Text("esc quit", "Esc 退出") + "\n")
+		b.WriteString("\n" + m.tr.Text("tab switch fields, left/right choose protocol, up/down choose node, enter create, esc back", "Tab 切换，左右键选择协议，上下键选择节点，回车创建，Esc 返回") + "\n")
+	case tuiStepRedeem:
+		b.WriteString(m.redeemInput.View() + "\n")
+		b.WriteString("\n" + m.tr.Text("enter redeem, esc back", "回车兑换，Esc 返回") + "\n")
 	}
 	return b.String()
+}
+
+func selectedMark(selected bool, label string) string {
+	if selected {
+		return "✓ " + label
+	}
+	return "  " + label
+}
+
+func formatRate(v int64) string {
+	if v <= 0 {
+		return "unlimited"
+	}
+	return fmt.Sprintf("%d B/s", v)
 }
 
 func firstReachableNode(nodes []probedNode) int {
