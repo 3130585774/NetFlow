@@ -132,6 +132,24 @@ input, select {
   color: #172033;
 }
 
+.date-control {
+  display: grid;
+  grid-template-columns: minmax(190px, 1fr) repeat(3, max-content);
+  gap: 8px;
+  align-items: center;
+}
+
+.mini {
+  min-height: 40px;
+  border: 1px solid #cfdde9;
+  border-radius: 6px;
+  padding: 0 10px;
+  background: #f8fafc;
+  color: #31506f;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
 .primary, .ghost {
   min-height: 40px;
   display: inline-flex;
@@ -316,5 +334,6 @@ td { color: #213246; }
   .auth-hero h1 { font-size: 36px; }
   .sidebar { position: static; }
   .kpis, .content-grid, .form-grid { grid-template-columns: 1fr; }
+  .date-control { grid-template-columns: 1fr; }
   .topbar { align-items: flex-start; flex-direction: column; }
 }

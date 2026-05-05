@@ -38,6 +38,21 @@ export const date = (v) => {
   return new Date(v).toLocaleString()
 }
 
+export const toLocalDateTimeInput = (v) => {
+  if (!v || String(v).startsWith('9999-12-31')) return ''
+  const d = new Date(v)
+  if (Number.isNaN(d.getTime())) return ''
+  const local = new Date(d.getTime() - d.getTimezoneOffset() * 60000)
+  return local.toISOString().slice(0, 16)
+}
+
+export const fromLocalDateTimeInput = (v) => {
+  if (!v) return ''
+  const d = new Date(v)
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toISOString()
+}
+
 export function useAuth(requiredRole) {
   const [token, setToken] = useState(api.token)
   const [me, setMe] = useState(null)
@@ -144,6 +159,15 @@ export function FormBand({ title, action, children, onSubmit }) {
 
 export function Field({ label, value, onChange, type = 'text' }) {
   return <label>{label}<input type={type} value={value ?? ''} onChange={(e) => onChange(e.target.value)} /></label>
+}
+
+export function DateTimeField({ label, value, onChange, allowNever = true }) {
+  function setDays(days) {
+    const d = new Date()
+    d.setDate(d.getDate() + days)
+    onChange(toLocalDateTimeInput(d.toISOString()))
+  }
+  return <label>{label}<div className="date-control"><input type="datetime-local" value={value ?? ''} onChange={(e) => onChange(e.target.value)} />{allowNever && <button type="button" className="mini" onClick={() => onChange('')}>永不过期</button>}<button type="button" className="mini" onClick={() => setDays(30)}>30天</button><button type="button" className="mini" onClick={() => setDays(365)}>1年</button></div></label>
 }
 
 export function SelectField({ label, value, onChange, options }) {

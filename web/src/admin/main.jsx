@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Activity, CircleDollarSign, Gauge, Globe2, Layers3, LogOut, Network, RefreshCw, Shield, Ticket, Users, Zap } from 'lucide-react'
-import { api, array, bytes, CopyValue, DataSection, date, Field, FormBand, Kpi, Loading, useAuth } from '../shared/api.jsx'
+import { api, array, bytes, CopyValue, DataSection, date, DateTimeField, Field, FormBand, fromLocalDateTimeInput, Kpi, Loading, toLocalDateTimeInput, useAuth } from '../shared/api.jsx'
 
 function AdminApp() {
   const auth = useAuth('admin')
@@ -95,13 +95,13 @@ function Customers({ data, reload }) {
       tunnel_limit: row.tunnel_limit || 0,
       monthly_traffic_max: row.monthly_traffic_max || 0,
       default_rate_limit: row.default_rate_limit || 0,
-      expires_at: isNever(row.expires_at) ? '' : row.expires_at,
+      expires_at: toLocalDateTimeInput(row.expires_at),
       disabled: Boolean(row.disabled_at)
     })
   }
 
   async function save() {
-    const payload = { ...form, tunnel_limit: Number(form.tunnel_limit), monthly_traffic_max: Number(form.monthly_traffic_max), default_rate_limit: Number(form.default_rate_limit) }
+    const payload = { ...form, tunnel_limit: Number(form.tunnel_limit), monthly_traffic_max: Number(form.monthly_traffic_max), default_rate_limit: Number(form.default_rate_limit), expires_at: fromLocalDateTimeInput(form.expires_at) }
     if (editing) await api.put(`/api/admin/users/${editing}`, payload)
     else await api.post('/api/admin/customers', payload)
     setEditing(null)
@@ -117,14 +117,14 @@ function Customers({ data, reload }) {
         <Field label="隧道数" type="number" value={form.tunnel_limit} onChange={(v) => setForm({ ...form, tunnel_limit: v })} />
         <Field label="月流量 bytes" type="number" value={form.monthly_traffic_max} onChange={(v) => setForm({ ...form, monthly_traffic_max: v })} />
         <Field label="限速 B/s" type="number" value={form.default_rate_limit} onChange={(v) => setForm({ ...form, default_rate_limit: v })} />
-        <Field label="过期时间 留空=永不过期" value={form.expires_at} onChange={(v) => setForm({ ...form, expires_at: v })} />
+        <DateTimeField label="过期时间" value={form.expires_at} onChange={(v) => setForm({ ...form, expires_at: v })} />
         <label>账号状态<select value={form.disabled ? 'disabled' : 'enabled'} onChange={(e) => setForm({ ...form, disabled: e.target.value === 'disabled' })}><option value="enabled">enabled</option><option value="disabled">disabled</option></select></label>
         {editing && <button className="ghost" type="button" onClick={() => { setEditing(null); setForm(blank) }}>取消编辑</button>}
       </FormBand>
       <DataSection title="客户列表" rows={data.customers} cols={[
         ['username', '账号'], ['role', '角色'], ['plan_id', '套餐'], ['tunnel_limit', '隧道'], ['monthly_traffic_max', '月流量', bytes],
         ['expires_at', '过期', (v) => isNever(v) ? '永不过期' : date(v)], ['disabled_at', '禁用', date],
-        ['user_id', '操作', (_, row) => <div className="row-actions"><button className="ghost" type="button" onClick={() => edit(row)}>编辑</button><button className="danger" type="button" onClick={async () => { await api.del(`/api/admin/users/${row.user_id}`); reload() }}>删除</button></div>]
+        ['user_id', '操作', (_, row) => <div className="row-actions"><button className="ghost" type="button" onClick={() => edit(row)}>编辑</button><button className="danger" type="button" onClick={async () => { if (!window.confirm(`删除客户 ${row.username}？`)) return; await api.del(`/api/admin/users/${row.user_id}`); reload() }}>删除</button></div>]
       ]} />
     </>
   )
@@ -170,11 +170,11 @@ function Cards({ data, reload }) {
 }
 
 function Nodes({ nodes, reload }) {
-  return <DataSection title="节点列表" rows={nodes} cols={[['node_id', '节点'], ['status', '状态'], ['region_id', '区域'], ['addr', '入口'], ['public_domain', '域名'], ['port_start', '起始端口'], ['port_end', '结束端口'], ['last_seen_at', '最后心跳', date], ['node_id', '操作', (_, row) => row.status === 'disabled' ? '已禁用' : <button className="danger" type="button" onClick={async () => { await api.post(`/api/admin/nodes/${row.node_id}/disable`, {}); reload() }}>禁用</button>]]} />
+  return <DataSection title="节点列表" rows={nodes} cols={[['node_id', '节点'], ['status', '状态'], ['region_id', '区域'], ['addr', '入口'], ['public_domain', '域名'], ['port_start', '起始端口'], ['port_end', '结束端口'], ['last_seen_at', '最后心跳', date], ['node_id', '操作', (_, row) => row.status === 'disabled' ? '已禁用' : <button className="danger" type="button" onClick={async () => { if (!window.confirm(`禁用节点 ${row.node_id}？`)) return; await api.post(`/api/admin/nodes/${row.node_id}/disable`, {}); reload() }}>禁用</button>]]} />
 }
 
 function Tunnels({ tunnels, reload }) {
-  return <DataSection title="隧道列表" rows={tunnels} cols={[['tunnel_id', 'ID'], ['client_id', '客户端'], ['node_id', '节点'], ['protocol', '协议'], ['public_host', '公网'], ['external_port', '端口'], ['target_addr', '目标'], ['rx_bytes', 'Rx', bytes], ['tx_bytes', 'Tx', bytes], ['status', '状态'], ['tunnel_id', '操作', (_, row) => row.status === 'closed' ? '已关闭' : <button className="danger" type="button" onClick={async () => { await api.post(`/api/admin/tunnels/${row.tunnel_id}/close`, {}); reload() }}>关闭</button>]]} />
+  return <DataSection title="隧道列表" rows={tunnels} cols={[['tunnel_id', 'ID'], ['client_id', '客户端'], ['node_id', '节点'], ['protocol', '协议'], ['public_host', '公网'], ['external_port', '端口'], ['target_addr', '目标'], ['rx_bytes', 'Rx', bytes], ['tx_bytes', 'Tx', bytes], ['status', '状态'], ['tunnel_id', '操作', (_, row) => row.status === 'closed' ? '已关闭' : <button className="danger" type="button" onClick={async () => { if (!window.confirm(`关闭隧道 ${row.tunnel_id}？`)) return; await api.post(`/api/admin/tunnels/${row.tunnel_id}/close`, {}); reload() }}>关闭</button>]]} />
 }
 
 function isNever(v) {
