@@ -450,6 +450,8 @@ var (
 	tuiActiveChip = lipgloss.NewStyle().Foreground(lipgloss.Color("16")).Background(tuiAccent).Padding(0, 1).Bold(true)
 	tuiMenuStyle  = lipgloss.NewStyle().Padding(0, 1)
 	tuiMenuActive = lipgloss.NewStyle().Foreground(lipgloss.Color("16")).Background(tuiAccent).Padding(0, 1).Bold(true)
+	tuiSegment    = lipgloss.NewStyle().Foreground(lipgloss.Color("248")).Background(lipgloss.Color("236")).Padding(0, 2)
+	tuiSegmentOn  = lipgloss.NewStyle().Foreground(lipgloss.Color("16")).Background(tuiAccent).Padding(0, 2).Bold(true)
 )
 
 func newTUIModel(center string, tr i18n.T) tuiModel {
@@ -802,7 +804,7 @@ func (m tuiModel) View() string {
 		if m.focus == 3 {
 			protoLabel = tuiTitleStyle.Render(m.tr.Text("protocol", "协议"))
 		}
-		body.WriteString(fmt.Sprintf("%s  %s %s\n\n", protoLabel, protocolChip(m.protocol == 0, "TCP"), protocolChip(m.protocol == 1, "UDP")))
+		body.WriteString(fmt.Sprintf("%s  %s\n\n", protoLabel, protocolSegments(m.protocol)))
 		nodeTitle := tuiSubtle.Render(m.tr.Text("node", "节点"))
 		if m.focus == 4 {
 			nodeTitle = tuiTitleStyle.Render(m.tr.Text("node", "节点"))
@@ -870,11 +872,15 @@ func (m tuiModel) nodeLine(i int, n probedNode) string {
 	return fmt.Sprintf("%s %s %s %s", prefix, n.Node.NodeID, tuiSubtle.Render(n.Node.Addr), latStyle.Render(n.Latency.String()))
 }
 
-func protocolChip(selected bool, label string) string {
-	if selected {
-		return tuiActiveChip.Render(label)
+func protocolSegments(selected int) string {
+	tcp := tuiSegment.Render("TCP")
+	udp := tuiSegment.Render("UDP")
+	if selected == 0 {
+		tcp = tuiSegmentOn.Render("TCP")
+	} else {
+		udp = tuiSegmentOn.Render("UDP")
 	}
-	return tuiChipStyle.Render(label)
+	return tcp + " " + udp
 }
 
 func formatRate(v int64) string {
