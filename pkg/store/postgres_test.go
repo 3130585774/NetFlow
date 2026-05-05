@@ -215,6 +215,52 @@ func TestDisableUserAndNodeCloseActiveTunnels(t *testing.T) {
 	}
 }
 
+func TestListNodesForCustomerOnlyReturnsOnlineNodes(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t, 24500, 24502)
+	defer s.Close()
+
+	region := testID("region")
+	onlineNode := testID("online")
+	offlineNode := testID("offline")
+	user, err := s.CreateUser(ctx, testID("customer"), "secret", RoleCustomer, 3, 0, 0, NeverExpires())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpsertRegion(ctx, region, region); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpsertPlan(ctx, proto.PlanInfo{PlanID: testID("plan"), Name: "Online", Days: 30, TunnelLimit: 3, Regions: []string{region}}); err != nil {
+		t.Fatal(err)
+	}
+	user.Regions = []string{region}
+	if err := s.UpsertNode(ctx, proto.RegisterNodeRequest{NodeID: onlineNode, Addr: "127.0.0.1:19100", RegionID: region, Token: "t", PortStart: 24500, PortEnd: 24501}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertNode(ctx, proto.RegisterNodeRequest{NodeID: offlineNode, Addr: "127.0.0.1:19101", RegionID: region, Token: "t", PortStart: 24502, PortEnd: 24502}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ExecContext(ctx, `update nodes set last_seen_at = ? where node_id = ?`, encodeTime(time.Now().UTC().Add(-time.Minute)), offlineNode); err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := s.ListNodesForUser(ctx, &user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 1 || nodes[0].NodeID != onlineNode || nodes[0].Status != "online" {
+		t.Fatalf("expected only online node, got %+v", nodes)
+	}
+	admin := user
+	admin.Role = RoleAdmin
+	nodes, err = s.ListNodesForUser(ctx, &admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) < 2 {
+		t.Fatalf("expected admin to see offline nodes too, got %+v", nodes)
+	}
+}
+
 func TestUserDefaultsUpdateAndDelete(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t, 25000, 25002)

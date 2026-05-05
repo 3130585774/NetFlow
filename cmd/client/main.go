@@ -357,6 +357,10 @@ func fetchTunnels(center, token string) ([]proto.TunnelInfo, error) {
 func probeNodes(nodes []proto.NodeInfo) []probedNode {
 	out := make([]probedNode, 0, len(nodes))
 	for _, n := range nodes {
+		if n.Status != "" && n.Status != "online" {
+			out = append(out, probedNode{Node: n, Err: fmt.Errorf("%s", n.Status)})
+			continue
+		}
 		start := time.Now()
 		conn, err := net.DialTimeout("tcp", n.Addr, 1200*time.Millisecond)
 		lat := time.Since(start)

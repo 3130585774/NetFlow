@@ -694,7 +694,8 @@ func (s *Store) listNodes(ctx context.Context, user *proto.UserInfo) ([]proto.No
 		if len(user.Regions) == 0 {
 			return []proto.NodeInfo{}, nil
 		}
-		q += ` where disabled_at = '' and region_id in (` + strings.TrimRight(strings.Repeat("?,", len(user.Regions)), ",") + `)`
+		q += ` where disabled_at = '' and last_seen_at >= ? and region_id in (` + strings.TrimRight(strings.Repeat("?,", len(user.Regions)), ",") + `)`
+		args = append(args, encodeTime(time.Now().UTC().Add(-30*time.Second)))
 		for _, r := range user.Regions {
 			args = append(args, r)
 		}
