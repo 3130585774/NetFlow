@@ -7,7 +7,8 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': 'http://127.0.0.1:18000',
-      '/v1': 'http://127.0.0.1:18000'
+      '/v1': 'http://127.0.0.1:18000',
+      '/metrics': 'http://127.0.0.1:18000'
     }
   }
 })

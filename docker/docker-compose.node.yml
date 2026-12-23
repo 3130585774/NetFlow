@@ -1,0 +1,42 @@
+# Production Node deployment template (Linux VPS recommended: host networking avoids
+# Docker port-range NAT overhead and preserves real public client IPs for ACL rules).
+#
+# Quick start:
+#   cp docker/node.env.example docker/node.env
+#   # edit docker/node.env
+#   docker compose -f docker/docker-compose.node.yml --env-file docker/node.env up -d
+
+services:
+  node:
+    image: ${NETFLOW_NODE_IMAGE:-crpi-bifis2sv3509lxlt.cn-shanghai.personal.cr.aliyuncs.com/mcaxe/netflow-node:latest}
+    container_name: netflow-node
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      NETFLOW_NODE_CENTER: ${NETFLOW_NODE_CENTER:?set NETFLOW_NODE_CENTER}
+      NETFLOW_NODE_ID: ${NETFLOW_NODE_ID:-node-1}
+      NETFLOW_NODE_ADDR: ${NETFLOW_NODE_ADDR:?set NETFLOW_NODE_ADDR (public_ip:19100)}
+      NETFLOW_NODE_PUBLIC_DOMAIN: ${NETFLOW_NODE_PUBLIC_DOMAIN:-}
+      NETFLOW_NODE_REGION: ${NETFLOW_NODE_REGION:-default}
+      NETFLOW_NODE_TENANT_ID: ${NETFLOW_NODE_TENANT_ID:-}
+      NETFLOW_NODE_TRANSPORT: ${NETFLOW_NODE_TRANSPORT:-tcp}
+      NETFLOW_NODE_TUNNEL_LISTEN: ${NETFLOW_NODE_TUNNEL_LISTEN:-:19100}
+      NETFLOW_NODE_HTTPS_LISTEN: ${NETFLOW_NODE_HTTPS_LISTEN:-}
+      NETFLOW_NODE_HTTPS_ADDR: ${NETFLOW_NODE_HTTPS_ADDR:-}
+      NETFLOW_NODE_QUIC_LISTEN: ${NETFLOW_NODE_QUIC_LISTEN:-}
+      NETFLOW_NODE_QUIC_ADDR: ${NETFLOW_NODE_QUIC_ADDR:-}
+      NETFLOW_NODE_TLS_CERT: ${NETFLOW_NODE_TLS_CERT:-}
+      NETFLOW_NODE_TLS_KEY: ${NETFLOW_NODE_TLS_KEY:-}
+      NETFLOW_NODE_PORT_START: ${NETFLOW_NODE_PORT_START:-20000}
+      NETFLOW_NODE_PORT_END: ${NETFLOW_NODE_PORT_END:-30000}
+      NETFLOW_NODE_METRICS_LISTEN: ${NETFLOW_NODE_METRICS_LISTEN:-127.0.0.1:19101}
+      NETFLOW_NODE_TOKEN: ${NETFLOW_NODE_TOKEN:?set NETFLOW_NODE_TOKEN}
+      NETFLOW_REJECT_DEFAULT_SECRETS: ${NETFLOW_REJECT_DEFAULT_SECRETS:-true}
+    # Uncomment to mount real TLS certificates for HTTPS/QUIC transports:
+    # volumes:
+    #   - /etc/letsencrypt/live/cn1.example.com:/etc/netflow/certs:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"

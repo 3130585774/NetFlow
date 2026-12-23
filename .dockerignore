@@ -1,0 +1,10 @@
+.git
+.gitignore
+dist/packages
+dist/run
+dist/images
+legacy_snapshot
+web/node_modules
+*.db
+*.log
+*.pid

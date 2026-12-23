@@ -1,0 +1,12 @@
+FROM --platform=$BUILDPLATFORM golang:1.27 AS certs
+
+FROM scratch
+ARG TARGETARCH
+LABEL org.opencontainers.image.title="netflow-center" \
+      org.opencontainers.image.description="NetFlow control plane API and Web console"
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY dist/bin/linux-docker-${TARGETARCH}/netflow-center /usr/local/bin/netflow-center
+COPY web/dist /app/web/dist
+WORKDIR /app
+EXPOSE 18000/tcp
+ENTRYPOINT ["/usr/local/bin/netflow-center"]

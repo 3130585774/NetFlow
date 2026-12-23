@@ -1,0 +1,74 @@
+# Production Center deployment template (Center + PostgreSQL + Redis).
+#
+# Quick start:
+#   NETFLOW_ADMIN_PASSWORD=strong-pwd \
+#   NETFLOW_ADMIN_TOKEN=strong-node-token \
+#   NETFLOW_DB_PASSWORD=strong-db-pwd \
+#   NETFLOW_PAYMENT_WEBHOOK_SECRET=strong-whsec \
+#   docker compose -f docker/docker-compose.center.yml up -d
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${NETFLOW_DB_USER:-netflow}
+      POSTGRES_PASSWORD: ${NETFLOW_DB_PASSWORD:-replace-db-password}
+      POSTGRES_DB: ${NETFLOW_DB_NAME:-netflow}
+    volumes:
+      - netflow_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${NETFLOW_DB_USER:-netflow} -d ${NETFLOW_DB_NAME:-netflow}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - netflow_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  center:
+    image: ${NETFLOW_CENTER_IMAGE:-crpi-bifis2sv3509lxlt.cn-shanghai.personal.cr.aliyuncs.com/mcaxe/netflow-center:latest}
+    container_name: netflow-center
+    restart: unless-stopped
+    ports:
+      - "${NETFLOW_CENTER_PORT:-18000}:18000"
+    environment:
+      NETFLOW_CENTER_ADDR: ":18000"
+      NETFLOW_ADMIN_USER: ${NETFLOW_ADMIN_USER:-admin}
+      NETFLOW_ADMIN_PASSWORD: ${NETFLOW_ADMIN_PASSWORD:-replace-admin-password}
+      NETFLOW_ADMIN_TOKEN: ${NETFLOW_ADMIN_TOKEN:-replace-node-token}
+      NETFLOW_METRICS_TOKEN: ${NETFLOW_METRICS_TOKEN:-}
+      NETFLOW_DB_HOST: postgres
+      NETFLOW_DB_PORT: "5432"
+      NETFLOW_DB_USER: ${NETFLOW_DB_USER:-netflow}
+      NETFLOW_DB_PASSWORD: ${NETFLOW_DB_PASSWORD:-replace-db-password}
+      NETFLOW_DB_NAME: ${NETFLOW_DB_NAME:-netflow}
+      NETFLOW_DB_SSLMODE: disable
+      NETFLOW_REDIS_ENABLED: "true"
+      NETFLOW_REDIS_ADDR: "redis:6379"
+      NETFLOW_PAYMENT_WEBHOOK_SECRET: ${NETFLOW_PAYMENT_WEBHOOK_SECRET:-replace-webhook-secret}
+      NETFLOW_PAYMENT_CALLBACK_BASE_URL: ${NETFLOW_PAYMENT_CALLBACK_BASE_URL:-http://127.0.0.1:18000}
+      NETFLOW_REJECT_DEFAULT_SECRETS: ${NETFLOW_REJECT_DEFAULT_SECRETS:-true}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+volumes:
+  netflow_pgdata:
+  netflow_redis:

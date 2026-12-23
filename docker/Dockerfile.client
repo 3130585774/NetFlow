@@ -1,0 +1,10 @@
+FROM --platform=$BUILDPLATFORM golang:1.27 AS certs
+
+FROM scratch
+ARG TARGETARCH
+LABEL org.opencontainers.image.title="netflow-client" \
+      org.opencontainers.image.description="NetFlow intranet tunneling client"
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY dist/bin/linux-docker-${TARGETARCH}/netflow-client /usr/local/bin/netflow-client
+WORKDIR /app
+ENTRYPOINT ["/usr/local/bin/netflow-client"]

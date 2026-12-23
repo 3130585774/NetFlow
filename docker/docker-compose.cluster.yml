@@ -1,0 +1,72 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: netflow
+      POSTGRES_PASSWORD: cluster-db-password
+      POSTGRES_DB: netflow
+    ports:
+      - "127.0.0.1:15432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U netflow -d netflow"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:8-alpine
+    ports:
+      - "127.0.0.1:16379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  center:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.cluster
+    entrypoint: ["/usr/local/bin/netflow-center", "--config", "/etc/netflow/config.yaml"]
+    volumes:
+      - ./configs/center.yaml:/etc/netflow/config.yaml:ro
+    ports:
+      - "127.0.0.1:18080:18000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  node-1:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.cluster
+    entrypoint: ["/usr/local/bin/netflow-node", "--config", "/etc/netflow/config.yaml"]
+    volumes:
+      - ./configs/node-1.yaml:/etc/netflow/config.yaml:ro
+    ports:
+      - "127.0.0.1:19100:19100"
+      - "127.0.0.1:19101:19101"
+      - "127.0.0.1:19443:19443"
+      - "127.0.0.1:19444:19444/udp"
+      - "127.0.0.1:20000-20010:20000-20010/tcp"
+      - "127.0.0.1:20000-20010:20000-20010/udp"
+    depends_on:
+      - center
+
+  node-2:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.cluster
+    entrypoint: ["/usr/local/bin/netflow-node", "--config", "/etc/netflow/config.yaml"]
+    volumes:
+      - ./configs/node-2.yaml:/etc/netflow/config.yaml:ro
+    ports:
+      - "127.0.0.1:19200:19200"
+      - "127.0.0.1:19201:19201"
+      - "127.0.0.1:19544:19544/udp"
+      - "127.0.0.1:20100-20105:20100-20105/tcp"
+      - "127.0.0.1:20100-20105:20100-20105/udp"
+    depends_on:
+      - center

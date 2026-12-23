@@ -12,16 +12,21 @@ import (
 )
 
 type Agent struct {
-	CenterURL    string
-	NodeID       string
-	NodeAddr     string
-	PublicDomain string
-	RegionID     string
-	Token        string
-	PortStart    int
-	PortEnd      int
-	Client       *http.Client
-	Interval     time.Duration
+	CenterURL      string
+	NodeID         string
+	NodeAddr       string
+	PublicDomain   string
+	RegionID       string
+	TenantID       string
+	Token          string
+	PortStart      int
+	PortEnd        int
+	Transport      string
+	TransportAddrs map[string]string
+	Capabilities   []string
+	ActiveConns    func() int
+	Client         *http.Client
+	Interval       time.Duration
 }
 
 func (a *Agent) Run(ctx context.Context) error {
@@ -48,7 +53,28 @@ func (a *Agent) Run(ctx context.Context) error {
 }
 
 func (a *Agent) register() error {
-	req := proto.RegisterNodeRequest{NodeID: a.NodeID, Addr: a.NodeAddr, PublicDomain: a.PublicDomain, RegionID: a.RegionID, Token: a.Token, PortStart: a.PortStart, PortEnd: a.PortEnd, Capabilities: []string{"tcp", "udp"}}
+	caps := a.Capabilities
+	if len(caps) == 0 {
+		caps = []string{"tcp", "udp"}
+	}
+	active := 0
+	if a.ActiveConns != nil {
+		active = a.ActiveConns()
+	}
+	req := proto.RegisterNodeRequest{
+		NodeID:            a.NodeID,
+		Addr:              a.NodeAddr,
+		PublicDomain:      a.PublicDomain,
+		RegionID:          a.RegionID,
+		TenantID:          a.TenantID,
+		Token:             a.Token,
+		PortStart:         a.PortStart,
+		PortEnd:           a.PortEnd,
+		Capabilities:      caps,
+		Transport:         a.Transport,
+		TransportAddrs:    a.TransportAddrs,
+		ActiveConnections: active,
+	}
 	if err := req.Validate(); err != nil {
 		return err
 	}

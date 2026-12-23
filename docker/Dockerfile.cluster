@@ -1,0 +1,10 @@
+FROM golang:1.27 AS certs
+
+FROM scratch
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+WORKDIR /app
+COPY dist/bin/linux-cluster/netflow-center /usr/local/bin/netflow-center
+COPY dist/bin/linux-cluster/netflow-node /usr/local/bin/netflow-node
+COPY dist/bin/linux-cluster/netflow-client /usr/local/bin/netflow-client
+COPY web/dist /app/web/dist
+ENTRYPOINT ["/usr/local/bin/netflow-center"]

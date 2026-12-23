@@ -5,6 +5,7 @@ center:
   admin_password: "admin"
   port_start: 20000
   port_end: 30000
+  metrics_token: ""
 
 database:
   host: "172.21.0.37"
@@ -15,13 +16,36 @@ database:
   sslmode: "disable"
   connect_timeout: "5"
 
+redis:
+  enabled: false
+  addr: "127.0.0.1:6379"
+  password: ""
+  db: 0
+  key_prefix: "netflow:"
+  node_ttl_seconds: 35
+  metrics_ttl_seconds: 300
+
+payment:
+  webhook_secret: "change-me-webhook"
+  callback_base_url: "http://127.0.0.1:18000"
+  order_ttl_minutes: 30
+
 node:
   center: "http://127.0.0.1:18000"
   node_id: "node-1"
   node_addr: "127.0.0.1:19100"
   public_domain: ""
   region: "default"
+  tenant_id: ""
+  transport: "tcp"
   tunnel_listen: ":19100"
+  https_listen: ""
+  https_addr: ""
+  quic_listen: ""
+  quic_addr: ""
+  tls_cert: ""
+  tls_key: ""
+  metrics_listen: ""
   port_start: 20000
   port_end: 30000
   token: "change-me"

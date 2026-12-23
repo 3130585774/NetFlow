@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -12,7 +13,11 @@ import (
 
 func openTestStore(t *testing.T, portStart, portEnd int) *Store {
 	t.Helper()
-	s, _, err := OpenDatabase(config.DefaultApp().Database, portStart, portEnd)
+	dbCfg := config.DefaultApp().Database
+	if dsn := os.Getenv("NETFLOW_TEST_DSN"); dsn != "" {
+		dbCfg.DSN = dsn
+	}
+	s, _, err := OpenDatabase(dbCfg, portStart, portEnd)
 	if err != nil {
 		t.Skipf("postgres is not available: %v", err)
 	}
@@ -315,5 +320,135 @@ func TestUserDefaultsUpdateAndDelete(t *testing.T) {
 	}
 	if _, err := s.UserByIDAllowDisabled(ctx, user.UserID); err == nil {
 		t.Fatal("expected deleted user to be gone")
+	}
+}
+
+func TestExtractHost(t *testing.T) {
+	cases := map[string]string{
+		"127.0.0.1:19100":        "127.0.0.1",
+		"node.example.com:19100": "node.example.com",
+		"node.example.com":       "node.example.com",
+		"[::1]:19100":            "::1",
+	}
+	for in, want := range cases {
+		if got := extractHost(in); got != want {
+			t.Fatalf("extractHost(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestPortReuseTenantIsolationACLAndPaymentWebhook(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t, 26000, 26001)
+	defer s.Close()
+
+	tenantA := testID("tenA")
+	tenantB := testID("tenB")
+	region := testID("reg")
+	planID := testID("paid")
+	nodeA := testID("nodeA")
+
+	if _, err := s.UpsertTenant(ctx, tenantA, "Tenant A", "active"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpsertTenant(ctx, tenantB, "Tenant B", "active"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpsertRegion(ctx, region, "Region"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpsertPlan(ctx, proto.PlanInfo{
+		PlanID:            planID,
+		Name:              "Pro",
+		Days:              30,
+		TunnelLimit:       2,
+		MonthlyTrafficMax: 1024 * 1024,
+		PriceCents:        1990,
+		Currency:          "CNY",
+		Regions:           []string{region},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertNode(ctx, proto.RegisterNodeRequest{
+		NodeID:       nodeA,
+		Addr:         "127.0.0.1:19100",
+		RegionID:     region,
+		TenantID:     tenantA,
+		Token:        "tok",
+		Transport:    "quic",
+		PortStart:    26000,
+		PortEnd:      26000,
+		Capabilities: []string{"tcp", "udp", "quic"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	userA, err := s.CreateUserWithTenant(ctx, tenantA, testID("userA"), "secret", RoleCustomer, 0, 0, 0, NeverExpires())
+	if err != nil {
+		t.Fatal(err)
+	}
+	userB, err := s.CreateUserWithTenant(ctx, tenantB, testID("userB"), "secret", RoleCustomer, 0, 0, 0, NeverExpires())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Order + idempotent payment webhook grants plan entitlement.
+	ord, err := s.CreateOrder(ctx, userA, proto.CreateOrderRequest{PlanID: planID, Provider: "stripe"}, "http://127.0.0.1:18000", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evt := proto.PaymentWebhookEvent{EventID: testID("evt"), EventType: "payment.succeeded", OrderID: ord.OrderID, ProviderTradeNo: "ch_123", AmountCents: 1990}
+	paidOrd, dup, err := s.ApplyPaymentWebhook(ctx, "stripe", evt)
+	if err != nil || dup || paidOrd.Status != "paid" {
+		t.Fatalf("unexpected webhook result: ord=%+v dup=%v err=%v", paidOrd, dup, err)
+	}
+	_, dup, err = s.ApplyPaymentWebhook(ctx, "stripe", evt)
+	if err != nil || !dup {
+		t.Fatalf("expected duplicate webhook to be idempotent: dup=%v err=%v", dup, err)
+	}
+
+	userA, err = s.UserByID(ctx, userA.UserID)
+	if err != nil || userA.PlanID != planID {
+		t.Fatalf("expected userA to have active plan %s, got %+v err=%v", planID, userA, err)
+	}
+
+	// Tenant B cannot see Tenant A's dedicated node.
+	userB.Regions = []string{region}
+	userB.PlanID = planID
+	nodesB, err := s.ListNodesForUser(ctx, &userB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range nodesB {
+		if n.NodeID == nodeA {
+			t.Fatalf("tenant B should not see tenant A dedicated node %s", nodeA)
+		}
+	}
+
+	// ACL target rule blocks port 22.
+	if _, err := s.CreateACLRule(ctx, userA, proto.ACLRuleInfo{Action: "deny", TargetPattern: "*:22", Protocol: "tcp", Priority: 10, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateTunnel(ctx, userA, proto.CreateTunnelRequest{ClientID: "c1", NodeID: nodeA, Protocol: "tcp", TargetAddr: "127.0.0.1:22"}); err == nil {
+		t.Fatal("expected ACL target rule to reject port 22")
+	}
+
+	// Create tunnel on single-port pool, close it, then reuse the same port!
+	t1, err := s.CreateTunnel(ctx, userA, proto.CreateTunnelRequest{ClientID: "c1", NodeID: nodeA, Protocol: "tcp", TargetAddr: "127.0.0.1:8080"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if t1.PublicHost != "127.0.0.1" {
+		t.Fatalf("expected PublicHost without port, got %q", t1.PublicHost)
+	}
+	if err := s.CloseTunnelForUser(ctx, userA, t1.TunnelID); err != nil {
+		t.Fatal(err)
+	}
+	t2, err := s.CreateTunnel(ctx, userA, proto.CreateTunnelRequest{ClientID: "c1", NodeID: nodeA, Protocol: "tcp", TargetAddr: "127.0.0.1:8081"})
+	if err != nil {
+		t.Fatalf("expected port reuse after tunnel close, got %v", err)
+	}
+	if t2.ExternalPort != t1.ExternalPort {
+		t.Fatalf("expected reused port %d, got %d", t1.ExternalPort, t2.ExternalPort)
 	}
 }

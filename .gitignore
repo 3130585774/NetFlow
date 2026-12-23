@@ -5,3 +5,4 @@ netflow.db
 *.db
 web/node_modules/
 web/dist/
+docker/node.env

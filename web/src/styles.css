@@ -285,7 +285,39 @@ input, select {
   margin-bottom: 16px;
 }
 
-.data-section h2 { padding: 18px 18px 0; }
+.data-section h2 { padding: 0; margin: 0; display: inline-flex; align-items: center; gap: 8px; }
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px 12px;
+  flex-wrap: wrap;
+}
+.section-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.table-search {
+  width: 210px;
+  min-height: 34px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+.count-badge {
+  font-size: 12px;
+  font-weight: 600;
+  color: #31506f;
+  background: #eef4f8;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+.active-toggle {
+  border-color: #0d5c63;
+  color: #0d5c63;
+  background: #edf7f6;
+}
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }
 th, td {

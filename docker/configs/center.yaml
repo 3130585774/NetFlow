@@ -1,0 +1,45 @@
+center:
+  addr: ":18000"
+  admin_token: "cluster-node-secret"
+  admin_user: "admin"
+  admin_password: "cluster-admin-password"
+  port_start: 20000
+  port_end: 20200
+  metrics_token: ""
+
+database:
+  host: "postgres"
+  port: "5432"
+  user: "netflow"
+  password: "cluster-db-password"
+  name: "netflow"
+  sslmode: "disable"
+  connect_timeout: "5"
+
+redis:
+  enabled: true
+  addr: "redis:6379"
+  password: ""
+  db: 0
+  key_prefix: "netflow:cluster:"
+  node_ttl_seconds: 35
+  metrics_ttl_seconds: 300
+
+payment:
+  webhook_secret: "cluster-webhook-secret"
+  callback_base_url: "http://127.0.0.1:18080"
+  order_ttl_minutes: 30
+
+node:
+  center: "http://center:18000"
+  node_id: "node-1"
+  node_addr: "127.0.0.1:19100"
+  region: "cn-east"
+  transport: "tcp"
+  tunnel_listen: ":19100"
+  port_start: 20000
+  port_end: 20010
+  token: "cluster-node-secret"
+
+security:
+  reject_default_secrets: true

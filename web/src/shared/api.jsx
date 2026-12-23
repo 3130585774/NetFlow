@@ -37,6 +37,12 @@ export const date = (v) => {
   if (String(v).startsWith('9999-12-31')) return '永不过期'
   return new Date(v).toLocaleString()
 }
+export const formatHostPort = (host, port) => {
+  if (!host) return empty
+  const clean = String(host).replace(/:\d+$/, '')
+  return port ? `${clean}:${port}` : clean
+}
+export const money = (cents = 0, currency = 'CNY') => `${currency || 'CNY'} ${(Number(cents || 0) / 100).toFixed(2)}`
 
 export const toLocalDateTimeInput = (v) => {
   if (!v || String(v).startsWith('9999-12-31')) return ''
@@ -174,13 +180,53 @@ export function SelectField({ label, value, onChange, options }) {
   return <label>{label}<select value={value} onChange={(e) => onChange(e.target.value)}>{options.map((o) => <option key={o} value={o}>{o}</option>)}</select></label>
 }
 
-export function DataSection({ title, rows, cols }) {
+export function DataSection({ title, rows, cols, actions }) {
   rows = array(rows)
-  return <section className="data-section"><h2>{title}</h2><div className="table-wrap"><table><thead><tr>{cols.map(([, label]) => <th key={label}>{label}</th>)}</tr></thead><tbody>{rows.length === 0 ? <tr><td colSpan={cols.length}>暂无数据</td></tr> : rows.map((row, idx) => <tr key={row.user_id || row.id || row.code || row.tunnel_id || row.node_id || idx}>{cols.map(([key, label, format]) => <td key={label}>{format ? format(row[key], row) : renderValue(row[key])}</td>)}</tr>)}</tbody></table></div></section>
+  const [query, setQuery] = useState('')
+  const q = query.trim().toLowerCase()
+  const filtered = q
+    ? rows.filter((row) => cols.some(([key]) => {
+        const val = row?.[key]
+        if (val === null || val === undefined) return false
+        const str = Array.isArray(val) ? val.join(' ') : typeof val === 'object' ? Object.keys(val).join(' ') : String(val)
+        return str.toLowerCase().includes(q)
+      }))
+    : rows
+  return (
+    <section className="data-section">
+      <div className="section-head">
+        <h2>{title} <span className="count-badge">{q ? `${filtered.length}/${rows.length}` : rows.length}</span></h2>
+        <div className="section-tools">
+          {actions}
+          {rows.length > 0 && <input className="table-search" placeholder="筛选..." value={query} onChange={(e) => setQuery(e.target.value)} />}
+        </div>
+      </div>
+      <div className="table-wrap">
+        <table>
+          <thead><tr>{cols.map(([, label]) => <th key={label}>{label}</th>)}</tr></thead>
+          <tbody>
+            {filtered.length === 0
+              ? <tr><td colSpan={cols.length}>{q ? '无匹配结果' : '暂无数据'}</td></tr>
+              : filtered.map((row, idx) => (
+                  <tr key={row.user_id || row.id || row.code || row.tunnel_id || row.node_id || row.order_id || row.rule_id || row.record_id || row.log_id || idx}>
+                    {cols.map(([key, label, format]) => <td key={label}>{format ? format(row[key], row) : renderValue(row[key])}</td>)}
+                  </tr>
+                ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  )
 }
 
-export function CopyValue({ value }) {
-  return <button className="copy" type="button" onClick={() => navigator.clipboard?.writeText(value)}><Copy size={14} />{value}</button>
+export function CopyValue({ value, label }) {
+  const [copied, setCopied] = useState(false)
+  function copy() {
+    navigator.clipboard?.writeText(String(value || ''))
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1400)
+  }
+  return <button className="copy" type="button" onClick={copy}><Copy size={14} />{copied ? '已复制' : (label || value)}</button>
 }
 
 function renderValue(v) {
