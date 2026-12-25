@@ -83,22 +83,29 @@ make cluster-down
 
 所有组件均提供极简 `scratch` 静态镜像（`netflow-node` ~12 MB、`netflow-center` ~17 MB、`netflow-client` ~9 MB），**全部配置支持 `NETFLOW_*` 环境变量，无需在节点机器手写 `config.yaml`**。
 
-### 3.0 一句话脚本安装（兼容 Ubuntu / Debian / CentOS / Rocky / AlmaLinux）
+### 3.0 一句话交互式脚本安装（兼容 Ubuntu / Debian / CentOS / Rocky / AlmaLinux）
 
-脚本 [scripts/install.sh](scripts/install.sh) 会自动检测并按需安装 Docker（海外/国内阿里云源自适应）、探测公网 IP、写入 `0600` 权限环境配置并拉起服务：
+脚本 [scripts/install.sh](scripts/install.sh) 会自动检测并按需安装 Docker（海外/国内阿里云源自适应）、探测公网 IP、按引导生成 `0600` 权限环境配置、可选自动放行本机防火墙并拉起服务：
 
 ```bash
-# 一句话安装 Center（自动拉起 Center + PostgreSQL 17 + Redis 8，并随机生成强密码及打印节点接入命令）
-curl -fsSL https://raw.githubusercontent.com/3130585774/NetFlow/main/scripts/install.sh | bash -s -- center \
-  --port 18000
+# 推荐：零参数启动交互式菜单与分步配置向导（支持安装/重配 Center & Node、升级、状态、日志、卸载、登录私有仓库）
+curl -fsSL https://raw.githubusercontent.com/3130585774/NetFlow/main/scripts/install.sh | bash
+```
 
-# 一句话安装 Node（支持 TCP + HTTPS + QUIC 同时监听，使用 host 网络零 NAT 损耗）
+也完全保留非交互自动化参数（适合批量发机 / Ansible / Cloud-Init）：
+
+```bash
+# 非交互一句话安装 Center（自动拉起 Center + PostgreSQL 17 + Redis 8，并随机生成强密码及打印节点接入命令）
+curl -fsSL https://raw.githubusercontent.com/3130585774/NetFlow/main/scripts/install.sh | bash -s -- center \
+  --port 18000 --auto-firewall
+
+# 非交互一句话安装 Node（支持 TCP + HTTPS + QUIC 同时监听，使用 host 网络零 NAT 损耗）
 curl -fsSL https://raw.githubusercontent.com/3130585774/NetFlow/main/scripts/install.sh | bash -s -- node \
   --center https://center.example.com \
   --id node-sh-1 \
   --token YOUR_NODE_TOKEN \
   --region cn-east \
-  --enable-https --enable-quic
+  --enable-https --enable-quic --auto-firewall
 
 # 日常运维（更新 / 查看状态 / 查看日志 / 卸载）
 curl -fsSL https://raw.githubusercontent.com/3130585774/NetFlow/main/scripts/install.sh | bash -s -- update node
@@ -106,7 +113,7 @@ curl -fsSL https://raw.githubusercontent.com/3130585774/NetFlow/main/scripts/ins
 curl -fsSL https://raw.githubusercontent.com/3130585774/NetFlow/main/scripts/install.sh | bash -s -- uninstall node --purge
 ```
 
-> 若镜像仓库设为私有，可先 `docker login` 或在命令中追加 `--acr-user <用户名> --acr-pass <密码>`。
+> 若镜像仓库设为私有，交互模式下在拉取失败时会自动引导 `docker login` 并重试；非交互模式可先 `docker login` 或追加 `--acr-user <用户名> --acr-pass <密码>`。
 
 ### 3.1 构建与推送多架构镜像（linux/amd64 + linux/arm64）
 
@@ -199,7 +206,7 @@ docker compose -f docker/docker-compose.center.yml up -d
 
 ## 4. 手动部署指南（Center + Node）
 
-### 3.1 构建前端与二进制
+### 4.1 构建前端与二进制
 
 ```bash
 # 构建 React 前端到 web/dist（包含 public / customer / admin 三个隔离产物）
@@ -212,7 +219,7 @@ go build -o netflow-node ./cmd/node
 go build -o netflow-client ./cmd/client
 ```
 
-### 3.2 编写 `config.yaml`
+### 4.2 编写 `config.yaml`
 
 Center 启动时自动建表并初始化默认租户 `default`、默认区域 `default`、默认套餐 `trial` 与管理员账号。
 
@@ -274,7 +281,7 @@ security:
   reject_default_secrets: true    # 生产环境设为 true，防止使用默认弱口令启动
 ```
 
-### 3.3 启动 Center 与 Node
+### 4.3 启动 Center 与 Node
 
 ```bash
 # 在中心服务器启动 center（确保同目录下存在 web/dist）
@@ -315,7 +322,7 @@ security:
 
 ## 6. 客户端使用指南（TUI / CLI / 多隧道守护）
 
-### 5.1 交互式 TUI（推荐日常个人使用）
+### 6.1 交互式 TUI（推荐日常个人使用）
 
 ```bash
 ./netflow-client --center http://127.0.0.1:18000 --lang auto
@@ -329,7 +336,7 @@ security:
   - `c`：快速创建隧道，`r`：刷新节点并并发测速，`x`：停止所有本地转发，`Esc`：返回/退出
 - 主界面右侧每秒刷新展示每条活动隧道的实时连接数、待命池数量和收发字节数。
 
-### 5.2 多隧道声明式守护模式（推荐常驻 / 开机自启）
+### 6.2 多隧道声明式守护模式（推荐常驻 / 开机自启）
 
 一次拉起并维护多条 TCP / UDP 隧道（例如同时映射 Minecraft Java + Bedrock + Web），按 `Ctrl+C` 或收到 `SIGTERM` 时自动关闭远端隧道释放端口。
 
@@ -367,7 +374,7 @@ export NETFLOW_PASSWORD="secret"
 
 支持的环境变量：`NETFLOW_CENTER`、`NETFLOW_TOKEN`、`NETFLOW_USERNAME`、`NETFLOW_PASSWORD`、`NETFLOW_TRANSPORT`。
 
-### 5.3 常用 CLI 子命令
+### 6.3 常用 CLI 子命令
 
 ```bash
 # 1) 注册客户账号
