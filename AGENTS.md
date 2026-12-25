@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-NetFlow is a Go module (`github.com/3130585774/netflow`) for an intranet tunneling system with three runtime roles. Command entrypoints live in `cmd/center`, `cmd/node`, and `cmd/client`. Shared Go code lives under `pkg/`: `config`, `logx`, `proto`, `registry`, `store`, `nodeagent`, and transports. Center persistence uses PostgreSQL through `pkg/store`. The center web console is a React/Vite app in `web/`, with source in `web/src` and production assets generated to `web/dist`. Tests are colocated with packages as `*_test.go`. Historical code is kept in `legacy_snapshot/2026-05-02/`; treat it as reference material, not active source.
+NetFlow is a Go module (`github.com/3130585774/netflow`) for an intranet tunneling system with three runtime roles. Command entrypoints live in `cmd/center`, `cmd/node`, and `cmd/client`. Shared Go code lives under `pkg/`: `acl`, `cache`, `config`, `i18n`, `logx`, `metrics`, `nodeagent`, `payment`, `proto`, `ratelimit`, `relay`, `store`, `transport`, and `tunnelproto`. Center persistence uses PostgreSQL through `pkg/store`. The center web console is a React/Vite app in `web/`, with source in `web/src` and production assets generated to `web/dist`. Tests are colocated with packages as `*_test.go`. Historical code is kept in `legacy_snapshot/2026-05-02/`; treat it as reference material, not active source.
 
 ## Build, Test, and Development Commands
 
@@ -11,7 +11,7 @@ NetFlow is a Go module (`github.com/3130585774/netflow`) for an intranet tunneli
 - `npm --prefix web run dev`: start the frontend dev server; `/api` and `/v1` proxy to `127.0.0.1:18000`.
 - `npm --prefix web run build`: build the center customer/admin web console into `web/dist`.
 - `make package`: build web assets and package center/node/client for Linux, Windows, and macOS.
-- `go test ./pkg/registry ./pkg/proto ./pkg/nodeagent`: run the main package test set during focused iteration.
+- `go test ./pkg/proto ./pkg/acl ./pkg/nodeagent ./pkg/transport/...`: run the main package test set during focused iteration.
 - `go run ./cmd/center`: start the center API and React web console. It reads `config.yaml` by default; use `--config /path/to/config.yaml` for another file.
 - `go run ./cmd/node`: start a node tunnel entrypoint from the `node` section in `config.yaml`.
 - `go run ./cmd/client --center http://127.0.0.1:18000 --lang auto`: open the Bubble Tea client TUI with system-language i18n.

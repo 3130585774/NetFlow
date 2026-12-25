@@ -10,17 +10,6 @@ import (
 	"sync"
 )
 
-type ForwardRequest struct {
-	ListenAddr string
-	TargetAddr string
-}
-
-// Transport is the legacy direct-forwarding interface kept for compatibility.
-type Transport interface {
-	Name() string
-	Serve(ctx context.Context, req ForwardRequest) error
-}
-
 // Listener accepts multiplexed or raw tunnel stream connections from clients.
 type Listener interface {
 	Accept(ctx context.Context) (net.Conn, error)
