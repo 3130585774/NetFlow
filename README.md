@@ -15,9 +15,9 @@ NetFlow 是一个面向游戏联机与本地服务外放的高性能三端内网
                     └────────────────┘ (双向鉴权) └───────────────┘
 ```
 
-- **控制面与数据面分离**：穿透业务流量不经 `center`，直连 `公网用户 <-> node <-> client <-> 本地服务`。
-- **多传输插件**：`client <-> node` 隧道通道支持 `tcp`、`https`（TLS + HTTP `CONNECT`）、`quic`（多路复用低延迟）。
-- **企业级安全与运营**：HMAC-SHA256 双向鉴权、多租户隔离、CIDR/目标 ACL、卡密与订单系统（签名 Webhook）、Prometheus 观测指标。
+- **控制面与数据面分离**：穿透业务流量不经 `center`，直连 `公网用户 <-> node <-> client <-> 本地服务`；`node ↔ center` 通过 SSE + Redis Pub/Sub 实时推送同步，隧道与 ACL 变更毫秒级生效。
+- **多传输插件与流多路复用**：`client <-> node` 支持 `tcp`（`yamux` 多路复用）、`https`（TLS + HTTP `CONNECT` + `yamux` 多路复用）、`quic`（原生多路复用低延迟）。
+- **企业级安全与运营**：HMAC-SHA256 双向鉴权、同源 `HttpOnly` Cookie + CSRF 防护、Redis 分布式认证限流、多租户隔离、CIDR/目标 ACL、卡密与订单系统（签名 Webhook）、`slog` 结构化 JSON 日志与 Prometheus 观测指标。
 
 ---
 
@@ -501,6 +501,9 @@ curl -X POST http://127.0.0.1:18000/api/admin/acl/rules \
   - `netflow_center_reported_traffic_bytes_total{direction}`
   - `netflow_center_orders_total{status}` / `netflow_center_revenue_cents_total`
   - `netflow_center_payment_webhooks_total{provider,result}` / `netflow_center_redis_ops_total{op,result}`
+- **结构化日志**（`pkg/logx`，基于 `log/slog`）：
+  - 默认输出 JSON 格式（含 `component`、`request_id`、`node_id`、`duration_ms` 等字段），便于接入 Loki / ELK。
+  - 可通过环境变量 `NETFLOW_LOG_FORMAT=text` 切换为可读文本模式，`NETFLOW_LOG_LEVEL=debug|info|warn|error` 调整日志级别。
 - **Node Prometheus 指标**（配置 `node.metrics_listen` 后访问 `http://<addr>/metrics`）：
   - `netflow_node_active_tunnels` / `netflow_node_active_connections{tunnel_id,protocol}`
   - `netflow_node_standby_pool_size{tunnel_id}` / `netflow_node_traffic_bytes_total{tunnel_id,direction}`
@@ -517,7 +520,8 @@ go test -race ./...
 # 核心热路径性能基准测试（预编译 ACL / 令牌桶限速 / 缓冲池转发）
 go test -bench=. -benchmem -run=^$ ./pkg/acl ./pkg/ratelimit ./pkg/relay
 
-# 前端开发热重载（自动代理 /api、/v1、/metrics 到 127.0.0.1:18000）
+# 前端类型检查与开发热重载（自动代理 /api、/v1、/metrics 到 127.0.0.1:18000）
+npm --prefix web run typecheck
 npm --prefix web run dev
 
 # 一键 Docker 集群全链路测试
