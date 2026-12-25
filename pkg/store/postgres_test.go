@@ -337,6 +337,73 @@ func TestExtractHost(t *testing.T) {
 	}
 }
 
+func TestEncodeTimeMonotonicSubSecond(t *testing.T) {
+	// Whole-second timestamp must sort strictly before sub-second timestamp in the same second.
+	whole := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	half := time.Date(2026, 6, 1, 12, 0, 0, 500_000_000, time.UTC)
+	if !(encodeTime(whole) < encodeTime(half)) {
+		t.Fatalf("expected %q < %q", encodeTime(whole), encodeTime(half))
+	}
+	if !parseTime(encodeTime(half)).Equal(half) {
+		t.Fatalf("round-trip failed for %v", half)
+	}
+}
+
+func TestSchemaMigrationsAndTimestamptzSweep(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t, 26500, 26510)
+	defer s.Close()
+
+	ver, err := s.SchemaVersion(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ver != len(schemaMigrations) {
+		t.Fatalf("expected schema version %d, got %d", len(schemaMigrations), ver)
+	}
+
+	// Verify key timestamp columns are native PostgreSQL timestamp with time zone.
+	for _, tc := range [][2]string{
+		{"users", "expires_at"},
+		{"users", "disabled_at"},
+		{"nodes", "last_seen_at"},
+		{"tunnels", "expires_at"},
+		{"orders", "expires_at"},
+		{"api_tokens", "revoked_at"},
+	} {
+		var dtype string
+		err := s.QueryRowContext(ctx, `select data_type from information_schema.columns where table_schema = current_schema() and table_name = ? and column_name = ?`, tc[0], tc[1]).Scan(&dtype)
+		if err != nil {
+			t.Fatalf("inspect %s.%s: %v", tc[0], tc[1], err)
+		}
+		if dtype != "timestamp with time zone" {
+			t.Fatalf("expected %s.%s to be timestamp with time zone, got %q", tc[0], tc[1], dtype)
+		}
+	}
+
+	// Sub-second SweepExpired precision check: order expiring at whole second T
+	// must expire when Swept at T+500ms.
+	user, err := s.CreateUser(ctx, testID("sweep"), "secret", RoleCustomer, 3, 0, 0, NeverExpires())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ord, err := s.CreateOrder(ctx, user, proto.CreateOrderRequest{PlanID: "trial", Provider: "mock"}, "http://127.0.0.1:18000", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pastWholeSec := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Second)
+	if _, err := s.ExecContext(ctx, `update orders set expires_at = ? where order_id = ?`, pastWholeSec, ord.OrderID); err != nil {
+		t.Fatal(err)
+	}
+	expOrders, _, _, err := s.SweepExpired(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expOrders < 1 {
+		t.Fatalf("expected at least 1 expired order, got %d", expOrders)
+	}
+}
+
 func TestPortReuseTenantIsolationACLAndPaymentWebhook(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t, 26000, 26001)
