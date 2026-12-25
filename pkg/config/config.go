@@ -21,6 +21,21 @@ type App struct {
 	Security Security `yaml:"security"`
 }
 
+// CenterConfig holds only the configuration sections required by cmd/center.
+type CenterConfig struct {
+	Center   Center   `yaml:"center"`
+	Database Database `yaml:"database"`
+	Redis    Redis    `yaml:"redis"`
+	Payment  Payment  `yaml:"payment"`
+	Security Security `yaml:"security"`
+}
+
+// NodeConfig holds only the configuration sections required by cmd/node.
+type NodeConfig struct {
+	Node     Node     `yaml:"node"`
+	Security Security `yaml:"security"`
+}
+
 type Center struct {
 	Addr          string `yaml:"addr"`
 	AdminToken    string `yaml:"admin_token"`
@@ -83,8 +98,8 @@ type Security struct {
 	RejectDefaultSecrets bool `yaml:"reject_default_secrets"`
 }
 
-func DefaultApp() App {
-	return App{
+func DefaultCenter() CenterConfig {
+	return CenterConfig{
 		Center: Center{
 			Addr:          ":18000",
 			AdminToken:    "change-me",
@@ -92,18 +107,6 @@ func DefaultApp() App {
 			AdminPassword: "admin",
 			PortStart:     20000,
 			PortEnd:       30000,
-		},
-		Node: Node{
-			Center:       "http://127.0.0.1:18000",
-			NodeID:       "node-1",
-			NodeAddr:     "127.0.0.1:19100",
-			PublicDomain: "",
-			Region:       "default",
-			Transport:    "tcp",
-			TunnelListen: ":19100",
-			PortStart:    20000,
-			PortEnd:      30000,
-			Token:        "change-me",
 		},
 		Database: Database{
 			Host:           "172.21.0.37",
@@ -129,115 +132,183 @@ func DefaultApp() App {
 	}
 }
 
-func LoadApp(path string) (App, error) {
-	cfg := DefaultApp()
-	if path != "" {
-		b, err := os.ReadFile(path)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return cfg, err
+func DefaultNode() NodeConfig {
+	return NodeConfig{
+		Node: Node{
+			Center:       "http://127.0.0.1:18000",
+			NodeID:       "node-1",
+			NodeAddr:     "127.0.0.1:19100",
+			PublicDomain: "",
+			Region:       "default",
+			Transport:    "tcp",
+			TunnelListen: ":19100",
+			PortStart:    20000,
+			PortEnd:      30000,
+			Token:        "change-me",
+		},
+	}
+}
+
+func DefaultApp() App {
+	cc := DefaultCenter()
+	nc := DefaultNode()
+	return App{
+		Center:   cc.Center,
+		Node:     nc.Node,
+		Database: cc.Database,
+		Redis:    cc.Redis,
+		Payment:  cc.Payment,
+		Security: cc.Security,
+	}
+}
+
+func loadYAMLFile(path string, dst any) error {
+	if path == "" {
+		return nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
 		}
-		if err == nil {
-			if err := yaml.Unmarshal(b, &cfg); err != nil {
-				return cfg, err
-			}
-		}
+		return err
+	}
+	return yaml.Unmarshal(b, dst)
+}
+
+// LoadCenter loads and validates only Center-relevant configuration
+// (defaults < YAML < NETFLOW_* environment variables).
+func LoadCenter(path string) (CenterConfig, error) {
+	cfg := DefaultCenter()
+	if err := loadYAMLFile(path, &cfg); err != nil {
+		return cfg, err
 	}
 	cfg.applyEnv()
 	cfg.applyDefaults()
 	return cfg, cfg.Validate()
 }
 
-// applyEnv overrides configuration values from NETFLOW_* environment variables,
-// enabling zero-config-file container deployments (defaults < YAML < env).
-func (c *App) applyEnv() {
-	setStr := func(dst *string, keys ...string) {
-		for _, k := range keys {
-			if v, ok := os.LookupEnv(k); ok && strings.TrimSpace(v) != "" {
-				*dst = strings.TrimSpace(v)
+// LoadNode loads and validates only Node-relevant configuration
+// (defaults < YAML < NETFLOW_* environment variables).
+func LoadNode(path string) (NodeConfig, error) {
+	cfg := DefaultNode()
+	if err := loadYAMLFile(path, &cfg); err != nil {
+		return cfg, err
+	}
+	cfg.applyEnv()
+	cfg.applyDefaults()
+	return cfg, cfg.Validate()
+}
+
+func LoadApp(path string) (App, error) {
+	cfg := DefaultApp()
+	if err := loadYAMLFile(path, &cfg); err != nil {
+		return cfg, err
+	}
+	cfg.applyEnv()
+	cfg.applyDefaults()
+	return cfg, cfg.Validate()
+}
+
+func setStrEnv(dst *string, keys ...string) {
+	for _, k := range keys {
+		if v, ok := os.LookupEnv(k); ok && strings.TrimSpace(v) != "" {
+			*dst = strings.TrimSpace(v)
+			return
+		}
+	}
+}
+
+func setIntEnv(dst *int, keys ...string) {
+	for _, k := range keys {
+		if v, ok := os.LookupEnv(k); ok && strings.TrimSpace(v) != "" {
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+				*dst = n
 				return
 			}
 		}
 	}
-	setInt := func(dst *int, keys ...string) {
-		for _, k := range keys {
-			if v, ok := os.LookupEnv(k); ok && strings.TrimSpace(v) != "" {
-				if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
-					*dst = n
-					return
-				}
-			}
-		}
-	}
-	setBool := func(dst *bool, keys ...string) {
-		for _, k := range keys {
-			if v, ok := os.LookupEnv(k); ok && strings.TrimSpace(v) != "" {
-				if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
-					*dst = b
-					return
-				}
-			}
-		}
-	}
-
-	// Center
-	setStr(&c.Center.Addr, "NETFLOW_CENTER_ADDR")
-	setStr(&c.Center.AdminToken, "NETFLOW_CENTER_ADMIN_TOKEN", "NETFLOW_ADMIN_TOKEN")
-	setStr(&c.Center.AdminUser, "NETFLOW_CENTER_ADMIN_USER", "NETFLOW_ADMIN_USER")
-	setStr(&c.Center.AdminPassword, "NETFLOW_CENTER_ADMIN_PASSWORD", "NETFLOW_ADMIN_PASSWORD")
-	setInt(&c.Center.PortStart, "NETFLOW_CENTER_PORT_START")
-	setInt(&c.Center.PortEnd, "NETFLOW_CENTER_PORT_END")
-	setStr(&c.Center.MetricsToken, "NETFLOW_CENTER_METRICS_TOKEN", "NETFLOW_METRICS_TOKEN")
-
-	// Database
-	setStr(&c.Database.DSN, "NETFLOW_DB_DSN", "DATABASE_URL")
-	setStr(&c.Database.Host, "NETFLOW_DB_HOST")
-	setStr(&c.Database.Port, "NETFLOW_DB_PORT")
-	setStr(&c.Database.User, "NETFLOW_DB_USER")
-	setStr(&c.Database.Password, "NETFLOW_DB_PASSWORD")
-	setStr(&c.Database.Name, "NETFLOW_DB_NAME")
-	setStr(&c.Database.SSLMode, "NETFLOW_DB_SSLMODE")
-	setStr(&c.Database.ConnectTimeout, "NETFLOW_DB_CONNECT_TIMEOUT")
-
-	// Redis
-	setBool(&c.Redis.Enabled, "NETFLOW_REDIS_ENABLED")
-	setStr(&c.Redis.Addr, "NETFLOW_REDIS_ADDR")
-	setStr(&c.Redis.Password, "NETFLOW_REDIS_PASSWORD")
-	setInt(&c.Redis.DB, "NETFLOW_REDIS_DB")
-	setStr(&c.Redis.KeyPrefix, "NETFLOW_REDIS_KEY_PREFIX")
-	setInt(&c.Redis.NodeTTLSeconds, "NETFLOW_REDIS_NODE_TTL_SECONDS")
-	setInt(&c.Redis.MetricsTTLSeconds, "NETFLOW_REDIS_METRICS_TTL_SECONDS")
-
-	// Payment
-	setStr(&c.Payment.WebhookSecret, "NETFLOW_PAYMENT_WEBHOOK_SECRET")
-	setStr(&c.Payment.CallbackBaseURL, "NETFLOW_PAYMENT_CALLBACK_BASE_URL")
-	setInt(&c.Payment.OrderTTLMinutes, "NETFLOW_PAYMENT_ORDER_TTL_MINUTES")
-
-	// Node
-	setStr(&c.Node.Center, "NETFLOW_NODE_CENTER", "NETFLOW_CENTER")
-	setStr(&c.Node.NodeID, "NETFLOW_NODE_ID")
-	setStr(&c.Node.NodeAddr, "NETFLOW_NODE_ADDR")
-	setStr(&c.Node.PublicDomain, "NETFLOW_NODE_PUBLIC_DOMAIN")
-	setStr(&c.Node.Region, "NETFLOW_NODE_REGION")
-	setStr(&c.Node.TenantID, "NETFLOW_NODE_TENANT_ID")
-	setStr(&c.Node.Transport, "NETFLOW_NODE_TRANSPORT")
-	setStr(&c.Node.TunnelListen, "NETFLOW_NODE_TUNNEL_LISTEN")
-	setStr(&c.Node.HTTPSListen, "NETFLOW_NODE_HTTPS_LISTEN")
-	setStr(&c.Node.HTTPSAddr, "NETFLOW_NODE_HTTPS_ADDR")
-	setStr(&c.Node.QUICListen, "NETFLOW_NODE_QUIC_LISTEN")
-	setStr(&c.Node.QUICAddr, "NETFLOW_NODE_QUIC_ADDR")
-	setStr(&c.Node.TLSCert, "NETFLOW_NODE_TLS_CERT")
-	setStr(&c.Node.TLSKey, "NETFLOW_NODE_TLS_KEY")
-	setStr(&c.Node.MetricsListen, "NETFLOW_NODE_METRICS_LISTEN")
-	setInt(&c.Node.PortStart, "NETFLOW_NODE_PORT_START")
-	setInt(&c.Node.PortEnd, "NETFLOW_NODE_PORT_END")
-	setStr(&c.Node.Token, "NETFLOW_NODE_TOKEN")
-
-	// Security
-	setBool(&c.Security.RejectDefaultSecrets, "NETFLOW_REJECT_DEFAULT_SECRETS")
 }
 
-func (c *App) applyDefaults() {
-	def := DefaultApp()
+func setBoolEnv(dst *bool, keys ...string) {
+	for _, k := range keys {
+		if v, ok := os.LookupEnv(k); ok && strings.TrimSpace(v) != "" {
+			if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
+				*dst = b
+				return
+			}
+		}
+	}
+}
+
+func (c *CenterConfig) applyEnv() {
+	setStrEnv(&c.Center.Addr, "NETFLOW_CENTER_ADDR")
+	setStrEnv(&c.Center.AdminToken, "NETFLOW_CENTER_ADMIN_TOKEN", "NETFLOW_ADMIN_TOKEN")
+	setStrEnv(&c.Center.AdminUser, "NETFLOW_CENTER_ADMIN_USER", "NETFLOW_ADMIN_USER")
+	setStrEnv(&c.Center.AdminPassword, "NETFLOW_CENTER_ADMIN_PASSWORD", "NETFLOW_ADMIN_PASSWORD")
+	setIntEnv(&c.Center.PortStart, "NETFLOW_CENTER_PORT_START")
+	setIntEnv(&c.Center.PortEnd, "NETFLOW_CENTER_PORT_END")
+	setStrEnv(&c.Center.MetricsToken, "NETFLOW_CENTER_METRICS_TOKEN", "NETFLOW_METRICS_TOKEN")
+
+	setStrEnv(&c.Database.DSN, "NETFLOW_DB_DSN", "DATABASE_URL")
+	setStrEnv(&c.Database.Host, "NETFLOW_DB_HOST")
+	setStrEnv(&c.Database.Port, "NETFLOW_DB_PORT")
+	setStrEnv(&c.Database.User, "NETFLOW_DB_USER")
+	setStrEnv(&c.Database.Password, "NETFLOW_DB_PASSWORD")
+	setStrEnv(&c.Database.Name, "NETFLOW_DB_NAME")
+	setStrEnv(&c.Database.SSLMode, "NETFLOW_DB_SSLMODE")
+	setStrEnv(&c.Database.ConnectTimeout, "NETFLOW_DB_CONNECT_TIMEOUT")
+
+	setBoolEnv(&c.Redis.Enabled, "NETFLOW_REDIS_ENABLED")
+	setStrEnv(&c.Redis.Addr, "NETFLOW_REDIS_ADDR")
+	setStrEnv(&c.Redis.Password, "NETFLOW_REDIS_PASSWORD")
+	setIntEnv(&c.Redis.DB, "NETFLOW_REDIS_DB")
+	setStrEnv(&c.Redis.KeyPrefix, "NETFLOW_REDIS_KEY_PREFIX")
+	setIntEnv(&c.Redis.NodeTTLSeconds, "NETFLOW_REDIS_NODE_TTL_SECONDS")
+	setIntEnv(&c.Redis.MetricsTTLSeconds, "NETFLOW_REDIS_METRICS_TTL_SECONDS")
+
+	setStrEnv(&c.Payment.WebhookSecret, "NETFLOW_PAYMENT_WEBHOOK_SECRET")
+	setStrEnv(&c.Payment.CallbackBaseURL, "NETFLOW_PAYMENT_CALLBACK_BASE_URL")
+	setIntEnv(&c.Payment.OrderTTLMinutes, "NETFLOW_PAYMENT_ORDER_TTL_MINUTES")
+
+	setBoolEnv(&c.Security.RejectDefaultSecrets, "NETFLOW_REJECT_DEFAULT_SECRETS")
+}
+
+func (c *NodeConfig) applyEnv() {
+	setStrEnv(&c.Node.Center, "NETFLOW_NODE_CENTER", "NETFLOW_CENTER")
+	setStrEnv(&c.Node.NodeID, "NETFLOW_NODE_ID")
+	setStrEnv(&c.Node.NodeAddr, "NETFLOW_NODE_ADDR")
+	setStrEnv(&c.Node.PublicDomain, "NETFLOW_NODE_PUBLIC_DOMAIN")
+	setStrEnv(&c.Node.Region, "NETFLOW_NODE_REGION")
+	setStrEnv(&c.Node.TenantID, "NETFLOW_NODE_TENANT_ID")
+	setStrEnv(&c.Node.Transport, "NETFLOW_NODE_TRANSPORT")
+	setStrEnv(&c.Node.TunnelListen, "NETFLOW_NODE_TUNNEL_LISTEN")
+	setStrEnv(&c.Node.HTTPSListen, "NETFLOW_NODE_HTTPS_LISTEN")
+	setStrEnv(&c.Node.HTTPSAddr, "NETFLOW_NODE_HTTPS_ADDR")
+	setStrEnv(&c.Node.QUICListen, "NETFLOW_NODE_QUIC_LISTEN")
+	setStrEnv(&c.Node.QUICAddr, "NETFLOW_NODE_QUIC_ADDR")
+	setStrEnv(&c.Node.TLSCert, "NETFLOW_NODE_TLS_CERT")
+	setStrEnv(&c.Node.TLSKey, "NETFLOW_NODE_TLS_KEY")
+	setStrEnv(&c.Node.MetricsListen, "NETFLOW_NODE_METRICS_LISTEN")
+	setIntEnv(&c.Node.PortStart, "NETFLOW_NODE_PORT_START")
+	setIntEnv(&c.Node.PortEnd, "NETFLOW_NODE_PORT_END")
+	setStrEnv(&c.Node.Token, "NETFLOW_NODE_TOKEN")
+
+	setBoolEnv(&c.Security.RejectDefaultSecrets, "NETFLOW_REJECT_DEFAULT_SECRETS")
+}
+
+func (c *App) applyEnv() {
+	cc := CenterConfig{Center: c.Center, Database: c.Database, Redis: c.Redis, Payment: c.Payment, Security: c.Security}
+	cc.applyEnv()
+	nc := NodeConfig{Node: c.Node, Security: cc.Security}
+	nc.applyEnv()
+	c.Center, c.Database, c.Redis, c.Payment = cc.Center, cc.Database, cc.Redis, cc.Payment
+	c.Node = nc.Node
+	c.Security = nc.Security
+}
+
+func (c *CenterConfig) applyDefaults() {
+	def := DefaultCenter()
 	if c.Center.Addr == "" {
 		c.Center.Addr = def.Center.Addr
 	}
@@ -255,35 +326,6 @@ func (c *App) applyDefaults() {
 	}
 	if c.Center.PortEnd == 0 {
 		c.Center.PortEnd = def.Center.PortEnd
-	}
-	if c.Node.Center == "" {
-		c.Node.Center = def.Node.Center
-	}
-	if c.Node.NodeID == "" {
-		c.Node.NodeID = def.Node.NodeID
-	}
-	if c.Node.NodeAddr == "" {
-		c.Node.NodeAddr = def.Node.NodeAddr
-	}
-	if c.Node.Region == "" {
-		c.Node.Region = def.Node.Region
-	}
-	if c.Node.Transport == "" {
-		c.Node.Transport = def.Node.Transport
-	} else {
-		c.Node.Transport = strings.ToLower(strings.TrimSpace(c.Node.Transport))
-	}
-	if c.Node.TunnelListen == "" {
-		c.Node.TunnelListen = def.Node.TunnelListen
-	}
-	if c.Node.PortStart == 0 {
-		c.Node.PortStart = def.Node.PortStart
-	}
-	if c.Node.PortEnd == 0 {
-		c.Node.PortEnd = def.Node.PortEnd
-	}
-	if c.Node.Token == "" {
-		c.Node.Token = def.Node.Token
 	}
 	if c.Database.Host == "" {
 		c.Database.Host = def.Database.Host
@@ -329,7 +371,49 @@ func (c *App) applyDefaults() {
 	}
 }
 
-func (c App) Validate() error {
+func (c *NodeConfig) applyDefaults() {
+	def := DefaultNode()
+	if c.Node.Center == "" {
+		c.Node.Center = def.Node.Center
+	}
+	if c.Node.NodeID == "" {
+		c.Node.NodeID = def.Node.NodeID
+	}
+	if c.Node.NodeAddr == "" {
+		c.Node.NodeAddr = def.Node.NodeAddr
+	}
+	if c.Node.Region == "" {
+		c.Node.Region = def.Node.Region
+	}
+	if c.Node.Transport == "" {
+		c.Node.Transport = def.Node.Transport
+	} else {
+		c.Node.Transport = strings.ToLower(strings.TrimSpace(c.Node.Transport))
+	}
+	if c.Node.TunnelListen == "" {
+		c.Node.TunnelListen = def.Node.TunnelListen
+	}
+	if c.Node.PortStart == 0 {
+		c.Node.PortStart = def.Node.PortStart
+	}
+	if c.Node.PortEnd == 0 {
+		c.Node.PortEnd = def.Node.PortEnd
+	}
+	if c.Node.Token == "" {
+		c.Node.Token = def.Node.Token
+	}
+}
+
+func (c *App) applyDefaults() {
+	cc := CenterConfig{Center: c.Center, Database: c.Database, Redis: c.Redis, Payment: c.Payment, Security: c.Security}
+	cc.applyDefaults()
+	nc := NodeConfig{Node: c.Node, Security: c.Security}
+	nc.applyDefaults()
+	c.Center, c.Database, c.Redis, c.Payment = cc.Center, cc.Database, cc.Redis, cc.Payment
+	c.Node = nc.Node
+}
+
+func (c CenterConfig) Validate() error {
 	if err := validatePortRange("center", c.Center.PortStart, c.Center.PortEnd); err != nil {
 		return err
 	}
@@ -350,6 +434,24 @@ func (c App) Validate() error {
 			return fmt.Errorf("database.port must be numeric: %w", err)
 		}
 	}
+	if c.Redis.Enabled {
+		if _, _, err := net.SplitHostPort(c.Redis.Addr); err != nil {
+			return fmt.Errorf("redis.addr must be host:port: %w", err)
+		}
+	}
+	if c.Redis.NodeTTLSeconds < 5 {
+		return errors.New("redis.node_ttl_seconds must be >= 5")
+	}
+	if c.Redis.MetricsTTLSeconds < 10 {
+		return errors.New("redis.metrics_ttl_seconds must be >= 10")
+	}
+	if c.Payment.OrderTTLMinutes < 1 {
+		return errors.New("payment.order_ttl_minutes must be >= 1")
+	}
+	return nil
+}
+
+func (c NodeConfig) Validate() error {
 	if c.Node.Center == "" {
 		return errors.New("node.center is required")
 	}
@@ -389,31 +491,19 @@ func (c App) Validate() error {
 	if c.Node.Token == "" {
 		return errors.New("node.token is required")
 	}
-	if c.Redis.Enabled {
-		if _, _, err := net.SplitHostPort(c.Redis.Addr); err != nil {
-			return fmt.Errorf("redis.addr must be host:port: %w", err)
-		}
-	}
-	if c.Redis.NodeTTLSeconds < 5 {
-		return errors.New("redis.node_ttl_seconds must be >= 5")
-	}
-	if c.Redis.MetricsTTLSeconds < 10 {
-		return errors.New("redis.metrics_ttl_seconds must be >= 10")
-	}
-	if c.Payment.OrderTTLMinutes < 1 {
-		return errors.New("payment.order_ttl_minutes must be >= 1")
-	}
 	return nil
 }
 
-func (c App) ValidateProductionSecrets() error {
-	if err := c.ValidateCenterProductionSecrets(); err != nil {
+func (c App) Validate() error {
+	cc := CenterConfig{Center: c.Center, Database: c.Database, Redis: c.Redis, Payment: c.Payment, Security: c.Security}
+	if err := cc.Validate(); err != nil {
 		return err
 	}
-	return c.ValidateNodeProductionSecrets()
+	nc := NodeConfig{Node: c.Node, Security: c.Security}
+	return nc.Validate()
 }
 
-func (c App) ValidateCenterProductionSecrets() error {
+func (c CenterConfig) ValidateProductionSecrets() error {
 	if !c.Security.RejectDefaultSecrets {
 		return nil
 	}
@@ -432,7 +522,7 @@ func (c App) ValidateCenterProductionSecrets() error {
 	return nil
 }
 
-func (c App) ValidateNodeProductionSecrets() error {
+func (c NodeConfig) ValidateProductionSecrets() error {
 	if !c.Security.RejectDefaultSecrets {
 		return nil
 	}
@@ -440,6 +530,23 @@ func (c App) ValidateNodeProductionSecrets() error {
 		return errors.New("node.token must be changed when security.reject_default_secrets is true")
 	}
 	return nil
+}
+
+func (c App) ValidateProductionSecrets() error {
+	if err := c.ValidateCenterProductionSecrets(); err != nil {
+		return err
+	}
+	return c.ValidateNodeProductionSecrets()
+}
+
+func (c App) ValidateCenterProductionSecrets() error {
+	return CenterConfig{
+		Center: c.Center, Database: c.Database, Redis: c.Redis, Payment: c.Payment, Security: c.Security,
+	}.ValidateProductionSecrets()
+}
+
+func (c App) ValidateNodeProductionSecrets() error {
+	return NodeConfig{Node: c.Node, Security: c.Security}.ValidateProductionSecrets()
 }
 
 func validatePortRange(section string, start, end int) error {

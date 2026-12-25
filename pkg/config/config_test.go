@@ -117,3 +117,59 @@ func TestLoadAppFromEnvWithoutConfigFile(t *testing.T) {
 		t.Fatalf("expected node prod secret check to pass, got %v", err)
 	}
 }
+
+func TestRoleSpecificConfigIsolation(t *testing.T) {
+	// Node config must succeed even when center/database sections in YAML are invalid.
+	nodeYAML := filepath.Join(t.TempDir(), "node.yaml")
+	if err := os.WriteFile(nodeYAML, []byte(`
+center:
+  port_start: 30000
+  port_end: 20000
+database:
+  port: "not-a-number"
+node:
+  center: "https://center.example.com"
+  node_id: "node-only-1"
+  node_addr: "1.2.3.4:19100"
+  token: "prod-node-secret"
+security:
+  reject_default_secrets: true
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nc, err := LoadNode(nodeYAML)
+	if err != nil {
+		t.Fatalf("LoadNode should ignore invalid center/database sections: %v", err)
+	}
+	if err := nc.ValidateProductionSecrets(); err != nil {
+		t.Fatalf("ValidateProductionSecrets failed for standalone node: %v", err)
+	}
+
+	// Center config must succeed even when node section in YAML is invalid.
+	centerYAML := filepath.Join(t.TempDir(), "center.yaml")
+	if err := os.WriteFile(centerYAML, []byte(`
+node:
+  transport: "invalid-ignored-by-center"
+  node_addr: "missing-port"
+center:
+  addr: ":18000"
+  admin_token: "prod-admin-tok"
+  admin_user: "admin"
+  admin_password: "prod-password"
+database:
+  password: "prod-db-password"
+payment:
+  webhook_secret: "prod-whsec"
+security:
+  reject_default_secrets: true
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cc, err := LoadCenter(centerYAML)
+	if err != nil {
+		t.Fatalf("LoadCenter should ignore invalid node section: %v", err)
+	}
+	if err := cc.ValidateProductionSecrets(); err != nil {
+		t.Fatalf("ValidateProductionSecrets failed for standalone center: %v", err)
+	}
+}

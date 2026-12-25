@@ -35,7 +35,15 @@ type ShortTermMetrics struct {
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
-// NodeCache caches node heartbeats, online presence, and short-term metrics.
+// NodeEvent signals that tunnel or ACL configuration for a node (or all nodes
+// when NodeID == "*") has changed and should be synchronized immediately.
+type NodeEvent struct {
+	NodeID string `json:"node_id"`
+	Reason string `json:"reason"`
+}
+
+// NodeCache caches node heartbeats, short-term metrics, distributed rate limits,
+// and real-time node change events across Center replicas.
 type NodeCache interface {
 	Enabled() bool
 	Healthy(ctx context.Context) bool
@@ -43,8 +51,24 @@ type NodeCache interface {
 	GetNodeHeartbeats(ctx context.Context, nodeIDs []string) (map[string]NodeHeartbeat, error)
 	RecordTraffic(ctx context.Context, nodeID string, reports []proto.TrafficReport) error
 	ListShortTermMetrics(ctx context.Context) ([]ShortTermMetrics, error)
+	AllowRate(ctx context.Context, key string, limit int, window time.Duration) (bool, error)
+	PublishNodeEvent(ctx context.Context, evt NodeEvent) error
+	SubscribeNodeEvents(ctx context.Context) (<-chan NodeEvent, func())
 	Close() error
 }
+
+// atomicRateLimitScript increments a fixed-window counter and sets its TTL
+// atomically on first creation. Returns 1 if allowed, 0 if rate-limited.
+var atomicRateLimitScript = redis.NewScript(`
+local current = redis.call("INCR", KEYS[1])
+if current == 1 then
+	redis.call("PEXPIRE", KEYS[1], ARGV[1])
+end
+if current <= tonumber(ARGV[2]) then
+	return 1
+end
+return 0
+`)
 
 // New creates a Redis-backed NodeCache when cfg.Enabled is true (falling back
 // cleanly to in-memory TTL caching when disabled or unreachable on individual ops).
@@ -102,6 +126,8 @@ func (r *RedisCache) hbKey(nodeID string) string      { return r.prefix + "node:
 func (r *RedisCache) onlineKey() string               { return r.prefix + "nodes:online" }
 func (r *RedisCache) metricsKey(nodeID string) string { return r.prefix + "metrics:node:" + nodeID }
 func (r *RedisCache) metricsSetKey() string           { return r.prefix + "metrics:nodes" }
+func (r *RedisCache) rateKey(key string) string       { return r.prefix + "rl:" + key }
+func (r *RedisCache) eventsChannel() string           { return r.prefix + "events:nodes" }
 
 func (r *RedisCache) RecordHeartbeat(ctx context.Context, hb NodeHeartbeat) error {
 	if hb.LastSeenAt.IsZero() {
@@ -197,6 +223,89 @@ func (r *RedisCache) ListShortTermMetrics(ctx context.Context) ([]ShortTermMetri
 	return out, nil
 }
 
+func (r *RedisCache) AllowRate(ctx context.Context, key string, limit int, window time.Duration) (bool, error) {
+	if limit <= 0 {
+		return true, nil
+	}
+	if window <= 0 {
+		window = 10 * time.Second
+	}
+	res, err := atomicRateLimitScript.Run(ctx, r.client, []string{r.rateKey(key)}, window.Milliseconds(), limit).Int()
+	if err != nil {
+		allowed, _ := r.fallback.AllowRate(ctx, key, limit, window)
+		return allowed, err
+	}
+	return res == 1, nil
+}
+
+func (r *RedisCache) PublishNodeEvent(ctx context.Context, evt NodeEvent) error {
+	raw, err := json.Marshal(evt)
+	if err != nil {
+		return err
+	}
+	if err := r.client.Publish(ctx, r.eventsChannel(), raw).Err(); err != nil {
+		_ = r.fallback.PublishNodeEvent(ctx, evt)
+		return err
+	}
+	return nil
+}
+
+func (r *RedisCache) SubscribeNodeEvents(ctx context.Context) (<-chan NodeEvent, func()) {
+	subCtx, cancel := context.WithCancel(ctx)
+	out := make(chan NodeEvent, 64)
+
+	// Also listen to fallback in-process events in case Redis publish failed.
+	fbCh, fbCancel := r.fallback.SubscribeNodeEvents(subCtx)
+	ps := r.client.Subscribe(subCtx, r.eventsChannel())
+
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			cancel()
+			fbCancel()
+			_ = ps.Close()
+		})
+	}
+
+	go func() {
+		defer close(out)
+		defer stop()
+		redisCh := ps.Channel()
+		for {
+			select {
+			case <-subCtx.Done():
+				return
+			case evt, ok := <-fbCh:
+				if !ok {
+					fbCh = nil
+					continue
+				}
+				select {
+				case out <- evt:
+				default:
+				}
+			case msg, ok := <-redisCh:
+				if !ok {
+					// Redis pubsub closed; keep fallback active until canceled.
+					redisCh = nil
+					if fbCh == nil {
+						return
+					}
+					continue
+				}
+				var evt NodeEvent
+				if json.Unmarshal([]byte(msg.Payload), &evt) == nil {
+					select {
+					case out <- evt:
+					default:
+					}
+				}
+			}
+		}
+	}()
+	return out, stop
+}
+
 func (r *RedisCache) Close() error {
 	return r.client.Close()
 }
@@ -208,6 +317,8 @@ type MemoryCache struct {
 	metricsTTL time.Duration
 	heartbeats map[string]hbEntry
 	metrics    map[string]metricsEntry
+	rates      map[string]rateEntry
+	subs       map[chan NodeEvent]struct{}
 }
 
 type hbEntry struct {
@@ -217,6 +328,11 @@ type hbEntry struct {
 
 type metricsEntry struct {
 	val       ShortTermMetrics
+	expiresAt time.Time
+}
+
+type rateEntry struct {
+	count     int
 	expiresAt time.Time
 }
 
@@ -232,6 +348,8 @@ func NewMemory(nodeTTL, metricsTTL time.Duration) *MemoryCache {
 		metricsTTL: metricsTTL,
 		heartbeats: map[string]hbEntry{},
 		metrics:    map[string]metricsEntry{},
+		rates:      map[string]rateEntry{},
+		subs:       map[chan NodeEvent]struct{}{},
 	}
 }
 
@@ -302,4 +420,64 @@ func (m *MemoryCache) ListShortTermMetrics(_ context.Context) ([]ShortTermMetric
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].NodeID < out[j].NodeID })
 	return out, nil
+}
+
+func (m *MemoryCache) AllowRate(_ context.Context, key string, limit int, window time.Duration) (bool, error) {
+	if limit <= 0 {
+		return true, nil
+	}
+	if window <= 0 {
+		window = 10 * time.Second
+	}
+	now := time.Now().UTC()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.rates) > 4096 {
+		for k, e := range m.rates {
+			if now.After(e.expiresAt) {
+				delete(m.rates, k)
+			}
+		}
+	}
+	entry, ok := m.rates[key]
+	if !ok || now.After(entry.expiresAt) {
+		entry = rateEntry{count: 0, expiresAt: now.Add(window)}
+	}
+	entry.count++
+	m.rates[key] = entry
+	return entry.count <= limit, nil
+}
+
+func (m *MemoryCache) PublishNodeEvent(_ context.Context, evt NodeEvent) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for ch := range m.subs {
+		select {
+		case ch <- evt:
+		default:
+		}
+	}
+	return nil
+}
+
+func (m *MemoryCache) SubscribeNodeEvents(ctx context.Context) (<-chan NodeEvent, func()) {
+	ch := make(chan NodeEvent, 64)
+	m.mu.Lock()
+	m.subs[ch] = struct{}{}
+	m.mu.Unlock()
+
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			m.mu.Lock()
+			delete(m.subs, ch)
+			m.mu.Unlock()
+			close(ch)
+		})
+	}
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+	return ch, stop
 }
