@@ -3,7 +3,12 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -120,5 +125,93 @@ func TestReconcileStopsClosedTunnelsAndUpdatesACL(t *testing.T) {
 func TestDeriveAdvertiseAddr(t *testing.T) {
 	if got := deriveAdvertiseAddr("10.0.0.5:19100", ":19443"); got != "10.0.0.5:19443" {
 		t.Fatalf("got %q, want 10.0.0.5:19443", got)
+	}
+}
+
+func TestRunnerReceivesInstantSSESync(t *testing.T) {
+	var mu sync.Mutex
+	tunnels := []proto.TunnelInfo{}
+	pushCh := make(chan string, 4)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/nodes/node-1/tunnels", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		snap := append([]proto.TunnelInfo(nil), tunnels...)
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(snap)
+	})
+	mux.HandleFunc("/api/nodes/node-1/events", func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, ": connected\n\n")
+		flusher.Flush()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case msg := <-pushCh:
+				_, _ = fmt.Fprintf(w, "event: sync\ndata: %s\n\n", msg)
+				flusher.Flush()
+			}
+		}
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Find a free ephemeral port for the test tunnel.
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("loopback tcp listen unavailable: %v", err)
+	}
+	freePort := probe.Addr().(*net.TCPAddr).Port
+	_ = probe.Close()
+
+	m := metrics.NewNode()
+	broker := newClientBroker(m)
+	runner := newTunnelRunner(nopLogger{}, "node-1", broker, m)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go runner.Run(ctx, srv.URL, "node-1", "tok")
+
+	// Wait for SSE connection to establish.
+	deadline := time.Now().Add(2 * time.Second)
+	for !runner.sseConnected.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !runner.sseConnected.Load() {
+		t.Fatal("expected runner to connect to SSE stream")
+	}
+
+	// Publish a new tunnel and trigger SSE push; runner should start it well under 500ms
+	// (much faster than the 3s fallback polling interval).
+	mu.Lock()
+	tunnels = []proto.TunnelInfo{{
+		TunnelID:     "tun-sse-1",
+		TenantID:     "default",
+		NodeID:       "node-1",
+		Protocol:     "tcp",
+		TargetAddr:   "127.0.0.1:8080",
+		ExternalPort: freePort,
+		TunnelSecret: "sec-sse",
+	}}
+	mu.Unlock()
+
+	start := time.Now()
+	pushCh <- `{"node_id":"node-1","reason":"tunnel.create"}`
+
+	for time.Since(start) < time.Second {
+		if _, ok := broker.lookup("tun-sse-1"); ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := broker.lookup("tun-sse-1"); !ok {
+		t.Fatal("expected SSE push to trigger tunnel sync within 1s")
+	}
+	if elapsed := time.Since(start); elapsed > 800*time.Millisecond {
+		t.Fatalf("SSE sync took too long: %s", elapsed)
 	}
 }

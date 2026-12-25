@@ -1,7 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -9,10 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/3130585774/netflow/pkg/cache"
 	"github.com/3130585774/netflow/pkg/config"
 	"github.com/3130585774/netflow/pkg/metrics"
 	"github.com/3130585774/netflow/pkg/payment"
+	"github.com/3130585774/netflow/pkg/proto"
 	"github.com/3130585774/netflow/pkg/ratelimit"
+	"github.com/3130585774/netflow/pkg/store"
 )
 
 func TestCenterMetricsAndTokenGuard(t *testing.T) {
@@ -118,5 +125,191 @@ func TestUnauthenticatedAdminAssetReturns404(t *testing.T) {
 	a.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/assets/index.js", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unauthenticated admin bundle asset, got %d", rec.Code)
+	}
+}
+
+type stubCenterStore struct {
+	CenterStore
+	userByToken   func(token string) (proto.UserInfo, error)
+	nodeTokenOK   func(nodeID, token string) bool
+	createTunnel  func(user proto.UserInfo, in proto.CreateTunnelRequest) (proto.TunnelInfo, error)
+	tunnelNodeID  func(tunnelID string) (string, error)
+	closeForUser  func(user proto.UserInfo, tunnelID string) error
+	auditRecorded []string
+}
+
+func (s *stubCenterStore) Ping(context.Context) error { return nil }
+func (s *stubCenterStore) UserByToken(_ context.Context, token string) (proto.UserInfo, error) {
+	if s.userByToken != nil {
+		return s.userByToken(token)
+	}
+	return proto.UserInfo{}, errors.New("unauthorized")
+}
+func (s *stubCenterStore) NodeTokenValid(_ context.Context, nodeID, token string) bool {
+	if s.nodeTokenOK != nil {
+		return s.nodeTokenOK(nodeID, token)
+	}
+	return false
+}
+func (s *stubCenterStore) CreateTunnelWithCache(_ context.Context, user proto.UserInfo, in proto.CreateTunnelRequest, _ cache.NodeCache) (proto.TunnelInfo, error) {
+	return s.createTunnel(user, in)
+}
+func (s *stubCenterStore) TunnelNodeID(_ context.Context, tunnelID string) (string, error) {
+	if s.tunnelNodeID != nil {
+		return s.tunnelNodeID(tunnelID)
+	}
+	return "", nil
+}
+func (s *stubCenterStore) CloseTunnelForUser(_ context.Context, user proto.UserInfo, tunnelID string) error {
+	if s.closeForUser != nil {
+		return s.closeForUser(user, tunnelID)
+	}
+	return nil
+}
+func (s *stubCenterStore) AddAuditLog(_ context.Context, in proto.AuditLogInfo) error {
+	s.auditRecorded = append(s.auditRecorded, in.Action)
+	return nil
+}
+
+func TestCenterMockStoreAndNodeSSEPush(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	memCache := cache.NewMemory(time.Minute, time.Minute)
+	hub := newNodeEventHub()
+	go hub.Run(ctx, memCache)
+
+	stub := &stubCenterStore{
+		userByToken: func(token string) (proto.UserInfo, error) {
+			if token == "user-tok" {
+				return proto.UserInfo{UserID: "u1", Username: "alice", Role: store.RoleCustomer, TenantID: "default"}, nil
+			}
+			return proto.UserInfo{}, errors.New("unauthorized")
+		},
+		nodeTokenOK: func(nodeID, token string) bool {
+			return nodeID == "node-1" && token == "node-tok"
+		},
+		createTunnel: func(user proto.UserInfo, in proto.CreateTunnelRequest) (proto.TunnelInfo, error) {
+			return proto.TunnelInfo{
+				TunnelID:     "tun_1",
+				NodeID:       in.NodeID,
+				UserID:       user.UserID,
+				Protocol:     in.Protocol,
+				TargetAddr:   in.TargetAddr,
+				ExternalPort: 20000,
+			}, nil
+		},
+		tunnelNodeID: func(tunnelID string) (string, error) {
+			return "node-1", nil
+		},
+	}
+
+	a := &app{
+		store:   stub,
+		cache:   memCache,
+		events:  hub,
+		metrics: metrics.NewCenter(),
+	}
+
+	srv := httptest.NewServer(a.handler())
+	defer srv.Close()
+
+	// Connect node SSE stream through full middleware stack (recover + requestLog + metrics).
+	sseReq, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/nodes/node-1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseReq.Header.Set("Authorization", "Bearer node-tok")
+	sseResp, err := srv.Client().Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on SSE endpoint, got %d", sseResp.StatusCode)
+	}
+
+	eventsCh := make(chan string, 4)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "data:") {
+				eventsCh <- strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			}
+		}
+	}()
+
+	// Give SSE subscription a brief moment to register, then create a tunnel via API.
+	time.Sleep(40 * time.Millisecond)
+	createBody := `{"client_id":"c1","node_id":"node-1","protocol":"tcp","target_addr":"127.0.0.1:8080"}`
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/tunnels", strings.NewReader(createBody))
+	req.Header.Set("Authorization", "Bearer user-tok")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 creating tunnel, got %d", resp.StatusCode)
+	}
+
+	select {
+	case raw := <-eventsCh:
+		var evt cache.NodeEvent
+		if err := json.Unmarshal([]byte(raw), &evt); err != nil {
+			t.Fatalf("bad SSE JSON %q: %v", raw, err)
+		}
+		if evt.NodeID != "node-1" || evt.Reason != "tunnel.create" {
+			t.Fatalf("unexpected SSE event: %+v", evt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for SSE push event after tunnel create")
+	}
+}
+
+func TestCookieCSRFProtection(t *testing.T) {
+	stub := &stubCenterStore{
+		userByToken: func(token string) (proto.UserInfo, error) {
+			if token == "cookie-tok" {
+				return proto.UserInfo{UserID: "u1", Username: "alice", Role: store.RoleCustomer, TenantID: "default"}, nil
+			}
+			return proto.UserInfo{}, errors.New("unauthorized")
+		},
+		createTunnel: func(user proto.UserInfo, in proto.CreateTunnelRequest) (proto.TunnelInfo, error) {
+			return proto.TunnelInfo{TunnelID: "tun_csrf", NodeID: in.NodeID}, nil
+		},
+	}
+	a := &app{store: stub, metrics: metrics.NewCenter()}
+	h := a.handler()
+	body := `{"client_id":"c1","node_id":"node-1","protocol":"tcp","target_addr":"127.0.0.1:8080"}`
+
+	// Cookie-authenticated POST without X-Requested-With header must be blocked (403).
+	req := httptest.NewRequest(http.MethodPost, "/api/tunnels", strings.NewReader(body))
+	req.AddCookie(&http.Cookie{Name: "nf_token", Value: "cookie-tok"})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cookie POST without CSRF header, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Cookie-authenticated POST WITH X-Requested-With: NetFlow must succeed (200).
+	req2 := httptest.NewRequest(http.MethodPost, "/api/tunnels", strings.NewReader(body))
+	req2.AddCookie(&http.Cookie{Name: "nf_token", Value: "cookie-tok"})
+	req2.Header.Set("X-Requested-With", "NetFlow")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 for cookie POST with CSRF header, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+
+	// Bearer-authenticated POST without X-Requested-With must still succeed for CLI clients.
+	req3 := httptest.NewRequest(http.MethodPost, "/api/tunnels", strings.NewReader(body))
+	req3.Header.Set("Authorization", "Bearer cookie-tok")
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("expected 200 for Bearer POST without CSRF header, got %d: %s", rec3.Code, rec3.Body.String())
 	}
 }

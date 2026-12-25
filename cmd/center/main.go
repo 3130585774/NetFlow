@@ -26,11 +26,12 @@ const (
 )
 
 type app struct {
-	store        *store.Store
+	store        CenterStore
 	cache        cache.NodeCache
+	events       *nodeEventHub
 	metrics      *metrics.CenterMetrics
 	authLimiter  *ratelimit.KeyedLimiter
-	log          interface{ Printf(string, ...any) }
+	log          *logx.Logger
 	adminToken   string
 	metricsToken string
 	paymentCfg   config.Payment
@@ -40,12 +41,12 @@ func main() {
 	configPath := flag.String("config", "config.yaml", "config file")
 	flag.Parse()
 
-	log := logx.New("[center]")
-	cfg, err := config.LoadApp(*configPath)
+	log := logx.New("center")
+	cfg, err := config.LoadCenter(*configPath)
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := cfg.ValidateCenterProductionSecrets(); err != nil {
+	if err := cfg.ValidateProductionSecrets(); err != nil {
 		log.Fatal(err)
 	}
 	s, dbDSN, err := store.OpenDatabase(cfg.Database, cfg.Center.PortStart, cfg.Center.PortEnd)
@@ -63,6 +64,7 @@ func main() {
 	a := &app{
 		store:        s,
 		cache:        nodeCache,
+		events:       newNodeEventHub(),
 		metrics:      metrics.NewCenter(),
 		authLimiter:  ratelimit.NewKeyed(2, 15, 10*time.Minute),
 		log:          log,
@@ -73,6 +75,7 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go a.events.Run(ctx, nodeCache)
 	go a.runSweeper(ctx)
 
 	srv := &http.Server{
@@ -90,7 +93,13 @@ func main() {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("center listening on %s db=%s redis_enabled=%v web=%s config=%s", cfg.Center.Addr, redactDSN(dbDSN), cfg.Redis.Enabled, "web/dist", *configPath)
+	log.Info("center started",
+		"addr", cfg.Center.Addr,
+		"db", redactDSN(dbDSN),
+		"redis_enabled", cfg.Redis.Enabled,
+		"web", "web/dist",
+		"config", *configPath,
+	)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
@@ -98,9 +107,11 @@ func main() {
 
 func (a *app) handler() http.Handler {
 	h := http.Handler(a.routes())
+	h = a.csrfMiddleware(h)
 	if a.metrics != nil {
 		h = a.metrics.Instrument(h)
 	}
+	h = a.requestLogMiddleware(h)
 	return a.recoverMiddleware(h)
 }
 
@@ -170,8 +181,15 @@ func (a *app) runSweeper(ctx context.Context) {
 				}
 				continue
 			}
+			if tunnels > 0 {
+				a.notifyNode(ctx, "*", "sweeper.expired")
+			}
 			if (orders > 0 || tunnels > 0 || tokens > 0) && a.log != nil {
-				a.log.Printf("sweeper cleaned expired_orders=%d expired_tunnels=%d pruned_tokens=%d", orders, tunnels, tokens)
+				a.log.Info("sweeper cleaned expired records",
+					"expired_orders", orders,
+					"expired_tunnels", tunnels,
+					"pruned_tokens", tokens,
+				)
 			}
 		}
 	}

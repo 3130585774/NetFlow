@@ -3,8 +3,8 @@ package tcp
 import (
 	"context"
 	"crypto/tls"
-	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/3130585774/netflow/pkg/transport"
@@ -14,41 +14,52 @@ func init() {
 	transport.Register(New())
 }
 
-type Transport struct{}
-
-func New() *Transport             { return &Transport{} }
-func (t *Transport) Name() string { return "tcp" }
-
-func (t *Transport) Serve(ctx context.Context, req transport.ForwardRequest) error {
-	ln, err := net.Listen("tcp", req.ListenAddr)
-	if err != nil {
-		return err
-	}
-	defer ln.Close()
-	go func() { <-ctx.Done(); _ = ln.Close() }()
-
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			return err
-		}
-		go pipe(c, req.TargetAddr)
-	}
+// Transport implements a yamux-multiplexed TCP tunnel carrier between client
+// and node with single-flight physical connection sharing and keepalive pings.
+type Transport struct {
+	once sync.Once
+	pool *transport.MuxClientPool
 }
+
+func New() *Transport {
+	t := &Transport{}
+	t.muxPool()
+	return t
+}
+
+func (t *Transport) muxPool() *transport.MuxClientPool {
+	t.once.Do(func() {
+		t.pool = transport.NewMuxClientPool(dialRawTCP)
+	})
+	return t.pool
+}
+
+func (t *Transport) Name() string { return "tcp" }
 
 func (t *Transport) Listen(ctx context.Context, addr string, _ *tls.Config) (transport.Listener, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-	}()
-	return &listener{ln: ln}, nil
+	acceptRaw := func() (net.Conn, error) {
+		conn, err := ln.Accept()
+		if err == nil {
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.SetNoDelay(true)
+				_ = tc.SetKeepAlive(true)
+				_ = tc.SetKeepAlivePeriod(15 * time.Second)
+			}
+		}
+		return conn, err
+	}
+	return transport.NewMuxListener(ctx, ln.Addr(), acceptRaw, ln.Close), nil
 }
 
-func (t *Transport) Dial(ctx context.Context, addr string, _ *tls.Config) (net.Conn, error) {
+func (t *Transport) Dial(ctx context.Context, addr string, tlsCfg *tls.Config) (net.Conn, error) {
+	return t.muxPool().Dial(ctx, addr, tlsCfg)
+}
+
+func dialRawTCP(ctx context.Context, addr string, _ *tls.Config) (net.Conn, error) {
 	d := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err == nil {
@@ -59,35 +70,4 @@ func (t *Transport) Dial(ctx context.Context, addr string, _ *tls.Config) (net.C
 	return conn, err
 }
 
-type listener struct {
-	ln net.Listener
-}
-
-func (l *listener) Accept(ctx context.Context) (net.Conn, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	conn, err := l.ln.Accept()
-	if err == nil {
-		if tc, ok := conn.(*net.TCPConn); ok {
-			_ = tc.SetNoDelay(true)
-			_ = tc.SetKeepAlive(true)
-			_ = tc.SetKeepAlivePeriod(15 * time.Second)
-		}
-	}
-	return conn, err
-}
-
-func (l *listener) Addr() net.Addr { return l.ln.Addr() }
-func (l *listener) Close() error   { return l.ln.Close() }
-
-func pipe(src net.Conn, target string) {
-	defer src.Close()
-	dst, err := net.Dial("tcp", target)
-	if err != nil {
-		return
-	}
-	defer dst.Close()
-	go io.Copy(dst, src)
-	io.Copy(src, dst)
-}
+var _ transport.Plugin = (*Transport)(nil)

@@ -84,6 +84,13 @@ func (a *app) apiAdminACLRules(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.audit(r, u, "admin.acl.create", rule.RuleID)
+		targetNode := "*"
+		if rule.TunnelID != "" {
+			if nid, err := a.store.TunnelNodeID(r.Context(), rule.TunnelID); err == nil && nid != "" {
+				targetNode = nid
+			}
+		}
+		a.notifyNode(r.Context(), targetNode, "admin.acl.create")
 		writeOK(w, rule)
 	default:
 		writeErr(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -102,6 +109,7 @@ func (a *app) apiAdminACLRuleSubroute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.audit(r, u, "admin.acl.delete", id)
+		a.notifyNode(r.Context(), "*", "admin.acl.delete")
 		writeOK(w, proto.APIResponse{OK: true})
 		return
 	}
@@ -240,6 +248,9 @@ func (a *app) apiAdminUserSubroute(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			a.audit(r, u, "admin.user.update", parts[0])
+			if in.Disabled {
+				a.notifyNode(r.Context(), "*", "admin.user.disable")
+			}
 			writeOK(w, user)
 			return
 		case http.MethodDelete:
@@ -248,6 +259,7 @@ func (a *app) apiAdminUserSubroute(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			a.audit(r, u, "admin.user.delete", parts[0])
+			a.notifyNode(r.Context(), "*", "admin.user.delete")
 			writeOK(w, proto.APIResponse{OK: true})
 			return
 		}
@@ -258,6 +270,7 @@ func (a *app) apiAdminUserSubroute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.audit(r, u, "admin.user.disable", parts[0])
+		a.notifyNode(r.Context(), "*", "admin.user.disable")
 		writeOK(w, proto.APIResponse{OK: true})
 		return
 	}
@@ -395,6 +408,7 @@ func (a *app) apiAdminNodeSubroute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.audit(r, u, "admin.node.disable", parts[0])
+		a.notifyNode(r.Context(), parts[0], "admin.node.disable")
 		writeOK(w, proto.APIResponse{OK: true})
 		return
 	}
@@ -409,11 +423,13 @@ func (a *app) apiAdminTunnelSubroute(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/admin/tunnels/")
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	if len(parts) == 2 && parts[1] == "close" && r.Method == http.MethodPost {
+		nodeID, _ := a.store.TunnelNodeID(r.Context(), parts[0])
 		if err := a.store.CloseTunnel(r.Context(), parts[0]); err != nil {
 			writeErr(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		a.audit(r, u, "admin.tunnel.close", parts[0])
+		a.notifyNode(r.Context(), nodeID, "admin.tunnel.close")
 		writeOK(w, proto.APIResponse{OK: true})
 		return
 	}

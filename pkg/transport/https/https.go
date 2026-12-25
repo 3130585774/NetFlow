@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -21,11 +20,26 @@ func init() {
 	transport.Register(New())
 }
 
-// Transport implements an HTTPS tunnel carrier using TLS + HTTP/1.1 CONNECT
-// hijack so tunnel connections traverse TLS/HTTP-friendly networks cleanly.
-type Transport struct{}
+// Transport implements a yamux-multiplexed HTTPS tunnel carrier using TLS +
+// HTTP/1.1 CONNECT hijack so multiple tunnel streams share one TLS connection.
+type Transport struct {
+	once sync.Once
+	pool *transport.MuxClientPool
+}
 
-func New() *Transport             { return &Transport{} }
+func New() *Transport {
+	t := &Transport{}
+	t.muxPool()
+	return t
+}
+
+func (t *Transport) muxPool() *transport.MuxClientPool {
+	t.once.Do(func() {
+		t.pool = transport.NewMuxClientPool(dialRawHTTPS)
+	})
+	return t.pool
+}
+
 func (t *Transport) Name() string { return "https" }
 
 func (t *Transport) Listen(ctx context.Context, addr string, tlsCfg *tls.Config) (transport.Listener, error) {
@@ -45,27 +59,85 @@ func (t *Transport) Listen(ctx context.Context, addr string, tlsCfg *tls.Config)
 		return nil, err
 	}
 	tlsLn := tls.NewListener(rawLn, cfg)
-	l := &listener{
-		ln:       tlsLn,
-		acceptCh: make(chan net.Conn, 128),
-		done:     make(chan struct{}),
+	rawAcceptCh := make(chan net.Conn, 128)
+	done := make(chan struct{})
+	var closeOnce sync.Once
+	closeDone := func() {
+		closeOnce.Do(func() { close(done) })
 	}
-	l.srv = &http.Server{
-		Handler:           http.HandlerFunc(l.handleHTTP),
+
+	srv := &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/healthz" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("ok"))
+				return
+			}
+			if r.Method != http.MethodConnect && !(r.Method == http.MethodPost && r.URL.Path == TunnelPath) {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "hijacking unsupported", http.StatusInternalServerError)
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			if _, err := rw.WriteString("HTTP/1.1 200 Connection Established\r\nX-NetFlow-Transport: https\r\n\r\n"); err != nil {
+				_ = conn.Close()
+				return
+			}
+			if err := rw.Flush(); err != nil {
+				_ = conn.Close()
+				return
+			}
+			wrapped := tunnelproto.NewBufferedConn(conn, rw.Reader)
+			select {
+			case rawAcceptCh <- wrapped:
+			case <-done:
+				_ = wrapped.Close()
+			}
+		}),
 	}
+
 	go func() {
-		<-ctx.Done()
-		_ = l.Close()
+		defer closeDone()
+		_ = srv.Serve(tlsLn)
 	}()
-	go func() {
-		defer l.closeDone()
-		_ = l.srv.Serve(tlsLn)
-	}()
-	return l, nil
+
+	acceptRaw := func() (net.Conn, error) {
+		select {
+		case c := <-rawAcceptCh:
+			return c, nil
+		case <-done:
+			return nil, net.ErrClosed
+		}
+	}
+	closeRaw := func() error {
+		closeDone()
+		err := tlsLn.Close()
+		_ = srv.Close()
+		for {
+			select {
+			case c := <-rawAcceptCh:
+				_ = c.Close()
+			default:
+				return err
+			}
+		}
+	}
+	return transport.NewMuxListener(ctx, tlsLn.Addr(), acceptRaw, closeRaw), nil
 }
 
 func (t *Transport) Dial(ctx context.Context, addr string, tlsCfg *tls.Config) (net.Conn, error) {
+	return t.muxPool().Dial(ctx, addr, tlsCfg)
+}
+
+func dialRawHTTPS(ctx context.Context, addr string, tlsCfg *tls.Config) (net.Conn, error) {
 	var cfg *tls.Config
 	if tlsCfg != nil {
 		cfg = tlsCfg.Clone()
@@ -79,7 +151,7 @@ func (t *Transport) Dial(ctx context.Context, addr string, tlsCfg *tls.Config) (
 		}
 	}
 	dialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second},
+		NetDialer: &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second},
 		Config:    cfg,
 	}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
@@ -110,84 +182,4 @@ func (t *Transport) Dial(ctx context.Context, addr string, tlsCfg *tls.Config) (
 	return tunnelproto.NewBufferedConn(conn, br), nil
 }
 
-type listener struct {
-	ln       net.Listener
-	srv      *http.Server
-	acceptCh chan net.Conn
-	done     chan struct{}
-	once     sync.Once
-}
-
-func (l *listener) handleHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet && r.URL.Path == "/healthz" {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-		return
-	}
-	if r.Method != http.MethodConnect && !(r.Method == http.MethodPost && r.URL.Path == TunnelPath) {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	hj, ok := w.(http.Hijacker)
-	if !ok {
-		http.Error(w, "hijacking unsupported", http.StatusInternalServerError)
-		return
-	}
-	conn, rw, err := hj.Hijack()
-	if err != nil {
-		return
-	}
-	if _, err := rw.WriteString("HTTP/1.1 200 Connection Established\r\nX-NetFlow-Transport: https\r\n\r\n"); err != nil {
-		_ = conn.Close()
-		return
-	}
-	if err := rw.Flush(); err != nil {
-		_ = conn.Close()
-		return
-	}
-	wrapped := tunnelproto.NewBufferedConn(conn, rw.Reader)
-	select {
-	case l.acceptCh <- wrapped:
-	case <-l.done:
-		_ = wrapped.Close()
-	}
-}
-
-func (l *listener) Accept(ctx context.Context) (net.Conn, error) {
-	select {
-	case conn := <-l.acceptCh:
-		return conn, nil
-	case <-l.done:
-		return nil, net.ErrClosed
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-func (l *listener) Addr() net.Addr { return l.ln.Addr() }
-
-func (l *listener) Close() error {
-	l.closeDone()
-	err := l.ln.Close()
-	if l.srv != nil {
-		_ = l.srv.Close()
-	}
-	return err
-}
-
-func (l *listener) closeDone() {
-	l.once.Do(func() {
-		close(l.done)
-		for {
-			select {
-			case c := <-l.acceptCh:
-				_ = c.Close()
-			default:
-				return
-			}
-		}
-	})
-}
-
 var _ transport.Plugin = (*Transport)(nil)
-var _ = errors.New

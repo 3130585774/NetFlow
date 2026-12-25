@@ -25,17 +25,18 @@ import (
 )
 
 func main() {
-	log := logx.New("[node]")
+	log := logx.New("node")
 	configPath := flag.String("config", "config.yaml", "config file")
 	flag.Parse()
-	cfg, err := config.LoadApp(*configPath)
+	cfg, err := config.LoadNode(*configPath)
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := cfg.ValidateNodeProductionSecrets(); err != nil {
+	if err := cfg.ValidateProductionSecrets(); err != nil {
 		log.Fatal(err)
 	}
 	node := cfg.Node
+	log = log.With("node_id", node.NodeID, "region", node.Region)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()

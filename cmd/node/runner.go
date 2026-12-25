@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -64,17 +65,20 @@ func (rt *runningTunnel) allowsAddr(ip netip.Addr, protocol string) bool {
 }
 
 type tunnelRunner struct {
-	log         interface{ Printf(string, ...any) }
-	center      string
-	nodeID      string
-	token       string
-	httpClient  *http.Client
-	broker      *clientBroker
-	metrics     *metrics.NodeMetrics
-	started     map[string]*runningTunnel
-	stats       *trafficStats
-	totalActive atomic.Int64
-	mu          sync.Mutex
+	log          interface{ Printf(string, ...any) }
+	center       string
+	nodeID       string
+	token        string
+	httpClient   *http.Client
+	sseClient    *http.Client
+	broker       *clientBroker
+	metrics      *metrics.NodeMetrics
+	started      map[string]*runningTunnel
+	stats        *trafficStats
+	totalActive  atomic.Int64
+	sseConnected atomic.Bool
+	syncCh       chan struct{}
+	mu           sync.Mutex
 }
 
 func newTunnelRunner(log interface{ Printf(string, ...any) }, nodeID string, broker *clientBroker, m *metrics.NodeMetrics) *tunnelRunner {
@@ -89,15 +93,29 @@ func newTunnelRunner(log interface{ Printf(string, ...any) }, nodeID string, bro
 				IdleConnTimeout:     60 * time.Second,
 			},
 		},
+		sseClient: &http.Client{
+			Timeout: 0, // Long-lived SSE stream; lifecycle bounded by request context.
+			Transport: &http.Transport{
+				DialContext: (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second}).DialContext,
+			},
+		},
 		broker:  broker,
 		metrics: m,
 		started: map[string]*runningTunnel{},
 		stats:   newTrafficStats(),
+		syncCh:  make(chan struct{}, 1),
 	}
 }
 
 func (r *tunnelRunner) TotalActiveConnections() int {
 	return int(r.totalActive.Load())
+}
+
+func (r *tunnelRunner) triggerSync() {
+	select {
+	case r.syncCh <- struct{}{}:
+	default:
+	}
 }
 
 func (r *tunnelRunner) Run(ctx context.Context, center, nodeID, token string) {
@@ -106,10 +124,13 @@ func (r *tunnelRunner) Run(ctx context.Context, center, nodeID, token string) {
 	r.token = token
 	r.syncTunnels(ctx, center, nodeID)
 
+	go r.watchEvents(ctx, center, nodeID)
+
 	tk := time.NewTicker(3 * time.Second)
 	reportTk := time.NewTicker(time.Minute)
 	defer tk.Stop()
 	defer reportTk.Stop()
+	var sseTicks int
 	for {
 		select {
 		case <-ctx.Done():
@@ -119,12 +140,80 @@ func (r *tunnelRunner) Run(ctx context.Context, center, nodeID, token string) {
 			r.reportTraffic(flushCtx)
 			cancel()
 			return
+		case <-r.syncCh:
+			sseTicks = 0
+			r.syncTunnels(ctx, center, nodeID)
 		case <-tk.C:
+			// While SSE push stream is connected, drop full-list reconciliation to every 30s;
+			// automatically fall back to 3s polling if SSE is disconnected.
+			if r.sseConnected.Load() {
+				sseTicks++
+				if sseTicks < 10 {
+					continue
+				}
+				sseTicks = 0
+			}
 			r.syncTunnels(ctx, center, nodeID)
 		case <-reportTk.C:
 			r.reportTraffic(ctx)
 		}
 	}
+}
+
+func (r *tunnelRunner) watchEvents(ctx context.Context, center, nodeID string) {
+	if center == "" || nodeID == "" {
+		return
+	}
+	backoff := 500 * time.Millisecond
+	for ctx.Err() == nil {
+		connected := r.consumeEventStream(ctx, center, nodeID)
+		r.sseConnected.Store(false)
+		if ctx.Err() != nil {
+			return
+		}
+		if connected {
+			backoff = 500 * time.Millisecond
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < 10*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+func (r *tunnelRunner) consumeEventStream(ctx context.Context, center, nodeID string) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/api/nodes/%s/events", center, nodeID), nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+r.token)
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := r.sseClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+
+	r.sseConnected.Store(true)
+	// Reconcile immediately after (re)subscribing so no changes during disconnect are missed.
+	r.triggerSync()
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 4096), 64*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "data:") {
+			r.triggerSync()
+		}
+	}
+	return true
 }
 
 func (r *tunnelRunner) syncTunnels(ctx context.Context, center, nodeID string) {

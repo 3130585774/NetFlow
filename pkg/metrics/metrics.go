@@ -256,9 +256,22 @@ func (w *statusWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
+func (w *statusWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func normalizeRoute(path string) string {
 	switch {
 	case strings.HasPrefix(path, "/api/nodes/"):
+		if strings.HasSuffix(path, "/events") {
+			return "/api/nodes/:id/events"
+		}
 		if strings.HasSuffix(path, "/tunnels") {
 			return "/api/nodes/:id/tunnels"
 		}

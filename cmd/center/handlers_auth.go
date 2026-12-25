@@ -69,7 +69,14 @@ func (a *app) apiLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.audit(r, out.User, "auth.login", out.User.UserID)
-	http.SetCookie(w, &http.Cookie{Name: "nf_token", Value: out.Token, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	http.SetCookie(w, &http.Cookie{
+		Name:     "nf_token",
+		Value:    out.Token,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   isHTTPS(r),
+		SameSite: http.SameSiteLaxMode,
+	})
 	writeOK(w, out)
 }
 
@@ -86,7 +93,15 @@ func (a *app) apiLogout(w http.ResponseWriter, r *http.Request) {
 		_ = a.store.RevokeToken(r.Context(), token)
 	}
 	a.audit(r, u, "auth.logout", u.UserID)
-	http.SetCookie(w, &http.Cookie{Name: "nf_token", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	http.SetCookie(w, &http.Cookie{
+		Name:     "nf_token",
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isHTTPS(r),
+		SameSite: http.SameSiteLaxMode,
+	})
 	writeOK(w, proto.APIResponse{OK: true})
 }
 

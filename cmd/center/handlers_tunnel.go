@@ -72,6 +72,10 @@ func (a *app) apiNodes(w http.ResponseWriter, r *http.Request) {
 func (a *app) apiNodeSubroute(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/nodes/")
 	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) == 2 && parts[1] == "events" && r.Method == http.MethodGet {
+		a.apiNodeEvents(w, r, parts[0])
+		return
+	}
 	if len(parts) == 2 && parts[1] == "tunnels" && r.Method == http.MethodGet {
 		if !a.requireNode(w, r, parts[0]) {
 			return
@@ -134,6 +138,7 @@ func (a *app) apiTunnels(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.audit(r, user, "tunnel.create", t.TunnelID)
+		a.notifyNode(r.Context(), t.NodeID, "tunnel.create")
 		writeOK(w, t)
 	case http.MethodGet:
 		nodeID := r.URL.Query().Get("node_id")
@@ -160,11 +165,13 @@ func (a *app) apiTunnelSubroute(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/tunnels/")
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	if len(parts) == 2 && parts[1] == "close" && r.Method == http.MethodPost {
+		nodeID, _ := a.store.TunnelNodeID(r.Context(), parts[0])
 		if err := a.store.CloseTunnelForUser(r.Context(), u, parts[0]); err != nil {
 			writeErr(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		a.audit(r, u, "tunnel.close", parts[0])
+		a.notifyNode(r.Context(), nodeID, "tunnel.close")
 		writeOK(w, proto.APIResponse{OK: true})
 		return
 	}
@@ -196,6 +203,13 @@ func (a *app) apiACLRules(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.audit(r, u, "acl.create", rule.RuleID)
+		targetNode := "*"
+		if rule.TunnelID != "" {
+			if nid, err := a.store.TunnelNodeID(r.Context(), rule.TunnelID); err == nil && nid != "" {
+				targetNode = nid
+			}
+		}
+		a.notifyNode(r.Context(), targetNode, "acl.create")
 		writeOK(w, rule)
 	default:
 		writeErr(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -214,6 +228,7 @@ func (a *app) apiACLRuleSubroute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.audit(r, u, "acl.delete", id)
+		a.notifyNode(r.Context(), "*", "acl.delete")
 		writeOK(w, proto.APIResponse{OK: true})
 		return
 	}

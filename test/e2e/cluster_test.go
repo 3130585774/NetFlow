@@ -132,6 +132,19 @@ func TestDockerClusterEndToEnd(t *testing.T) {
 	}
 	adminTok := adminLogin.Token
 
+	// Verify cookie-authenticated mutating API requests enforce X-Requested-With CSRF protection.
+	csrfReq, _ := http.NewRequest(http.MethodPost, api.base+"/api/admin/regions", strings.NewReader(`{"region_id":"csrf-test","name":"CSRF"}`))
+	csrfReq.Header.Set("Content-Type", "application/json")
+	csrfReq.AddCookie(&http.Cookie{Name: "nf_token", Value: adminTok})
+	csrfResp, err := api.hc.Do(csrfReq)
+	if err != nil {
+		t.Fatalf("csrf check request failed: %v", err)
+	}
+	csrfResp.Body.Close()
+	if csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cookie POST without CSRF header, got %d", csrfResp.StatusCode)
+	}
+
 	var summary proto.MetricsSummary
 	waitForCondition(t, 30*time.Second, "both nodes online via Redis", func() bool {
 		code, _ := api.doJSON(t, http.MethodGet, "/api/admin/metrics/summary", adminTok, nil, &summary)
